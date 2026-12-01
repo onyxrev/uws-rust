@@ -1,0 +1,10 @@
+[package]
+name = "uws-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure types, coordinate math, 256-byte Claim Records, the claim DAG, and deterministic integer EMA state for UWS (RFC-0001)."
+
+[dependencies]
+blake3.workspace = true
+ed25519-dalek.workspace = true

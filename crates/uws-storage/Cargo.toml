@@ -1,0 +1,11 @@
+[package]
+name = "uws-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "1 TiB sparse 32x32 micro-tiled mmap store, append-only WAL, sparse EMA index, and 60-second rollups for UWS (RFC-0001)."
+
+[dependencies]
+blake3.workspace = true
+memmap2.workspace = true
+uws-core = { path = "../uws-core" }

@@ -1,0 +1,14 @@
+[package]
+name = "uws-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Noise_XX transport, framed binary protocol, READ_RECT streaming, and endpoint-record gossip for UWS (RFC-0001)."
+
+[dependencies]
+ed25519-dalek.workspace = true
+sha2.workspace = true
+snow.workspace = true
+tokio.workspace = true
+uws-core = { path = "../uws-core" }
+uws-storage = { path = "../uws-storage" }

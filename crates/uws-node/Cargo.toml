@@ -1,0 +1,14 @@
+[package]
+name = "uws-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The UWS node CLI: wires the block store and the wire server into a running block node (RFC-0001)."
+
+[dependencies]
+ed25519-dalek.workspace = true
+getrandom = "0.2"
+tokio.workspace = true
+uws-core = { path = "../uws-core" }
+uws-net = { path = "../uws-net" }
+uws-storage = { path = "../uws-storage" }
