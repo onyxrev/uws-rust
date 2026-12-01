@@ -427,22 +427,22 @@ pub fn decode_read_rect_chunk(payload: &[u8]) -> Result<(u32, u8, Vec<i32>), Net
 
 // ---------------------------------------------------------------- DAG SYNC
 
-/// `GET_TIPS` payload: the pagination cursor (§6.6). `0x00..00` begins a
+/// `GET_HASHES` payload: the pagination cursor (§6.6). `0x00..00` begins a
 /// new iteration; otherwise the last hash of the previous page.
-pub fn encode_get_tips(cursor: &[u8; 32]) -> Vec<u8> {
+pub fn encode_get_hashes(cursor: &[u8; 32]) -> Vec<u8> {
     PayloadWriter::new().bytes(cursor).into_payload()
 }
 
-pub fn decode_get_tips(payload: &[u8]) -> Result<[u8; 32], NetError> {
+pub fn decode_get_hashes(payload: &[u8]) -> Result<[u8; 32], NetError> {
     if payload.len() != 32 {
         return Err(NetError::Malformed(
-            "GET_TIPS payload must be exactly 32 bytes".into(),
+            "GET_HASHES payload must be exactly 32 bytes".into(),
         ));
     }
     Ok(payload[..32].try_into().expect("32 bytes"))
 }
 
-/// `TIPS_RESP` / `GET_CLAIMS` payload: a list of 32-byte hashes (§6.6).
+/// `HASHES` / `GET_CLAIMS` payload: a list of 32-byte hashes (§6.6).
 fn encode_hash_list(op: &str, hashes: &[[u8; 32]], cap: usize) -> Result<Vec<u8>, NetError> {
     if hashes.len() > cap {
         return Err(NetError::Malformed(format!(
@@ -482,12 +482,12 @@ fn decode_hash_list(
     Ok(hashes)
 }
 
-pub fn encode_tips_resp(hashes: &[[u8; 32]]) -> Result<Vec<u8>, NetError> {
-    encode_hash_list("TIPS_RESP", hashes, frame::MAX_TIP_HASHES)
+pub fn encode_hashes_resp(hashes: &[[u8; 32]]) -> Result<Vec<u8>, NetError> {
+    encode_hash_list("HASHES", hashes, frame::MAX_HASH_BATCH)
 }
 
-pub fn decode_tips_resp(payload: &[u8]) -> Result<Vec<[u8; 32]>, NetError> {
-    decode_hash_list("TIPS_RESP", payload, 32, frame::MAX_TIP_HASHES)
+pub fn decode_hashes_resp(payload: &[u8]) -> Result<Vec<[u8; 32]>, NetError> {
+    decode_hash_list("HASHES", payload, 32, frame::MAX_HASH_BATCH)
 }
 
 pub fn encode_get_claims(hashes: &[[u8; 32]]) -> Result<Vec<u8>, NetError> {
@@ -742,14 +742,14 @@ mod tests {
     #[test]
     fn get_tips_payload_round_trip() {
         let cursor = [0x42u8; 32];
-        let payload = encode_get_tips(&cursor);
+        let payload = encode_get_hashes(&cursor);
         assert_eq!(payload.len(), 32);
-        assert_eq!(decode_get_tips(&payload).unwrap(), cursor);
-        assert_eq!(decode_get_tips(&[0; 32]).unwrap(), [0; 32]);
+        assert_eq!(decode_get_hashes(&payload).unwrap(), cursor);
+        assert_eq!(decode_get_hashes(&[0; 32]).unwrap(), [0; 32]);
         // Wrong lengths are malformed.
-        assert!(decode_get_tips(&[]).is_err());
-        assert!(decode_get_tips(&[0; 31]).is_err());
-        assert!(decode_get_tips(&[0; 33]).is_err());
+        assert!(decode_get_hashes(&[]).is_err());
+        assert!(decode_get_hashes(&[0; 31]).is_err());
+        assert!(decode_get_hashes(&[0; 33]).is_err());
     }
 
     #[test]

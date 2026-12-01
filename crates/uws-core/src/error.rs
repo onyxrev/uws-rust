@@ -22,10 +22,6 @@ pub enum CoreError {
     /// `min_claim_pow` threshold (RFC-0001 §4.5). `have` is the record's
     /// difficulty, `need` the enforced minimum.
     PowBelowMinimum { have: u32, need: u32 },
-    /// A parent of the record was rejected by the local proof-of-work
-    /// policy (RFC-0001 §4.5): the parent will never exist locally, so
-    /// the record is permanently unresolvable and is rejected with it.
-    PowAncestorRejected { parent: [u8; 32] },
     /// A PoW grind exhausted the 64-bit nonce space without meeting the
     /// target difficulty (RFC-0001 §4.5).
     GrindExhausted,
@@ -50,14 +46,6 @@ impl fmt::Display for CoreError {
             Self::PowBelowMinimum { have, need } => write!(
                 f,
                 "claim proof of work has {have} leading zero bits, local policy requires {need}"
-            ),
-            Self::PowAncestorRejected { parent } => write!(
-                f,
-                "claim parent {} was rejected by local proof-of-work policy",
-                parent
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<String>()
             ),
             Self::GrindExhausted => {
                 write!(f, "proof-of-work grind exhausted the 64-bit nonce space")
@@ -112,10 +100,6 @@ mod tests {
             err.to_string(),
             "claim proof of work has 3 leading zero bits, local policy requires 8"
         );
-        let err = CoreError::PowAncestorRejected { parent: [0xAB; 32] };
-        let msg = err.to_string();
-        assert!(msg.starts_with("claim parent "));
-        assert!(msg.contains("abababab"));
         assert_eq!(
             CoreError::GrindExhausted.to_string(),
             "proof-of-work grind exhausted the 64-bit nonce space"

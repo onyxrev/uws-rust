@@ -1,9 +1,10 @@
-//! Peer-side DAG synchronization and resolver gossip (RFC-0001 §4.4, §6.6).
+//! Record-set synchronization and resolver gossip (RFC-0001 §4.4, §6.6).
 //!
-//! `sync_dag` pulls the peer's DAG tips, then recursively fetches Claim
-//! Records (and their unknown parents) until it reaches known hashes or
-//! genesis. `pull_endpoint_records` resolves endpoint records for every
-//! block the local inventory knows, applying the §5.2 rules.
+//! `sync_records` reconciles the peer's record-hash set: page `GET_HASHES`
+//! over every hash the peer holds, then fetch missing Claim Records in
+//! batches. Every record is judged in isolation on arrival (§4.2/§4.5).
+//! `pull_endpoint_records` resolves endpoint records for every block the
+//! local inventory knows, applying the §5.2 rules.
 //!
 //! Locking discipline: the shared inventory and endpoint cache are locked
 //! only for short, synchronous sections — never across network awaits — so
@@ -19,7 +20,7 @@ use crate::error::NetError;
 use crate::frame::{self, opcode};
 use crate::proto;
 use ed25519_dalek::SigningKey;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,22 +29,19 @@ use uws_core::claim::{derive_block, ClaimRecord, ZERO_HASH};
 use uws_core::coords::BlockId;
 use uws_core::dag::Inventory;
 
-/// Outcome of one `sync_dag` run.
+/// Outcome of one `sync_records` run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SyncOutcome {
-    /// Tip hashes the peer reported, across all pages.
-    pub tips: usize,
+    /// Record hashes the peer reported, across all pages.
+    pub hashes: usize,
     /// Claim Records received.
     pub fetched: usize,
-    /// Records newly inserted into the local DAG.
+    /// Records newly inserted into the local record set.
     pub inserted: usize,
     /// Records rejected as invalid (bad signature, bounds, encoding) or
     /// unrequested (§6.6 puller hardening).
     pub rejected: usize,
-    /// Records left unresolved: their parents were unavailable from this
-    /// peer.
-    pub unresolved: usize,
-    /// A per-sync cap was hit (records or unknown tips); the remainder
+    /// A per-sync cap was hit (records or unknown hashes); the remainder
     /// is left for the next cycle.
     pub capped: bool,
     /// Peers that could not be connected, stalled past the I/O timeout,
@@ -51,30 +49,20 @@ pub struct SyncOutcome {
     pub failed: usize,
 }
 
-impl SyncOutcome {
-    /// Records that entered the pipeline this run (fetched + rejected at
-    /// the filter) — the running count against the cap.
-    fn fetched_total(&self) -> usize {
-        self.fetched + self.rejected
-    }
-}
+/// Maximum unknown record hashes one `sync_records` run will chase (§6.6
+/// puller hardening): bounds the `requested` set against a hostile peer
+/// feeding endless fabricated hash pages, and — because every record is
+/// fetched only by a requested hash — the fetch volume beyond it.
+/// Known hashes are a cheap set lookup and do not count, so large sets
+/// keep making progress across cycles without persisted cursors.
+pub const MAX_SYNC_HASHES: usize = 65_536;
 
-/// Maximum records one `sync_dag` run will ingest (§6.6 puller
-/// hardening): bounds the memory a hostile peer can consume through
-/// fabricated parent chains. 65,536 records = 16 MiB.
-pub const MAX_SYNC_RECORDS: usize = 65_536;
-
-/// Maximum unknown tip hashes one `sync_dag` run will chase (§6.6 puller
-/// hardening): bounds the `requested` set against a hostile peer feeding
-/// endless fabricated tip pages. Known tips are a cheap set lookup and
-/// do not count, so large flat DAGs keep making progress across cycles
-/// without persisted cursors.
-pub const MAX_SYNC_TIPS: usize = 65_536;
-
-/// Pull the peer's DAG into the local inventory (§6.6): walk the tip
-/// pages (cursor pagination), then recursively fetch records and their
-/// unknown parents, inserting in dependency order.
-pub async fn sync_dag(
+/// Reconcile the peer's record set into the local inventory (§6.6): page
+/// `GET_HASHES` over every hash the peer holds (cursor pagination), then
+/// fetch missing records in batches. Each record is judged in isolation
+/// (§4.2/§4.5); hashes refused by local policy are remembered as a
+/// fetch-suppression hint and not re-requested.
+pub async fn sync_records(
     client: &mut Client,
     inventory: &Mutex<Inventory>,
 ) -> Result<SyncOutcome, NetError> {
@@ -84,126 +72,92 @@ pub async fn sync_dag(
     let mut requested: HashSet<[u8; 32]> = HashSet::new();
     let mut wanted: VecDeque<[u8; 32]> = VecDeque::new();
 
-    // Records received but not yet insertable (parents still missing).
-    let mut pending: HashMap<[u8; 32], ClaimRecord> = HashMap::new();
-
-    // Tip walk (§6.6 pagination): start at cursor zero and repeat with
-    // the last hash of each full page until a short page ends the
-    // iteration.
+    // Hash pagination (§6.6): start at cursor zero and repeat with the
+    // last hash of each full page until a short page ends the iteration.
     let mut cursor = ZERO_HASH;
-    let mut unknown_tips = 0usize;
+    let mut chased = 0usize;
     loop {
         let (op, payload) = client
-            .request(opcode::GET_TIPS, &proto::encode_get_tips(&cursor))
+            .request(opcode::GET_HASHES, &proto::encode_get_hashes(&cursor))
             .await?;
-        if op != opcode::TIPS_RESP {
-            return Err(unexpected(opcode::TIPS_RESP, op, payload));
+        if op != opcode::HASHES {
+            return Err(unexpected(opcode::HASHES, op, payload));
         }
-        let tips = proto::decode_tips_resp(&payload)?;
-        let tip_count = tips.len();
-        let last_tip = tips.last().copied();
-        outcome.tips += tip_count;
+        let hashes = proto::decode_hashes_resp(&payload)?;
+        let page_count = hashes.len();
+        let last = hashes.last().copied();
+        outcome.hashes += page_count;
 
         {
             let inv = inventory.lock().await;
-            for tip in tips {
-                // §4.5: policy-rejected hashes are permanently
-                // unavailable — never re-request them.
-                if !inv.contains(&tip) && !inv.is_pow_rejected(&tip) && requested.insert(tip) {
-                    wanted.push_back(tip);
-                    unknown_tips += 1;
+            for hash in hashes {
+                // §4.5: policy-refused hashes are remembered — never
+                // re-request them.
+                if !inv.contains(&hash) && !inv.is_pow_rejected(&hash) && requested.insert(hash) {
+                    wanted.push_back(hash);
+                    chased += 1;
                 }
             }
         }
-        // Tip hardening (§6.6): endless fabricated tip pages cannot
-        // balloon the request set past this bound.
-        let hit_tip_cap = unknown_tips >= MAX_SYNC_TIPS;
-
-        // Ingest everything outstanding: `ingest` retries internally and
-        // returns the records whose parents are still unknown.
-        while !wanted.is_empty() {
-            let take = wanted.len().min(frame::MAX_CLAIM_BATCH);
-            let batch: Vec<[u8; 32]> = (0..take)
-                .map(|_| wanted.pop_front().expect("non-empty"))
-                .collect();
-            let payload = proto::encode_get_claims(&batch)?;
-            let (op, resp) = client.request(opcode::GET_CLAIMS, &payload).await?;
-            if op != opcode::CLAIMS_RESP {
-                return Err(unexpected(opcode::CLAIMS_RESP, op, resp));
-            }
-            let records = proto::decode_claims_resp(&resp)?;
-            // Puller hardening (§6.6): only records whose hash we asked
-            // for enter the pipeline; anything else a peer pushes is
-            // dropped and counted.
-            let records: Vec<ClaimRecord> = records
-                .into_iter()
-                .filter(|record| {
-                    let known = requested.contains(&record.record_hash());
-                    if !known {
-                        outcome.rejected += 1;
-                    }
-                    known
-                })
-                .collect();
-            outcome.fetched += records.len();
-            let cap_remaining = MAX_SYNC_RECORDS.saturating_sub(outcome.fetched_total());
-            for record in records.into_iter().take(cap_remaining) {
-                pending.insert(record.record_hash(), record);
-            }
-            if outcome.fetched_total() >= MAX_SYNC_RECORDS {
-                outcome.capped = true;
-                break;
-            }
-
-            {
-                let mut inv = inventory.lock().await;
-                let feed: Vec<ClaimRecord> = pending.values().cloned().collect();
-                let result = inv.ingest(feed);
-                outcome.inserted += result.inserted;
-                outcome.rejected += result.rejected;
-                pending = result
-                    .leftovers
-                    .into_iter()
-                    .map(|record| (record.record_hash(), record))
-                    .collect();
-            }
-
-            // Queue the unknown parents of stuck records for the next batch.
-            {
-                let inv = inventory.lock().await;
-                for record in pending.values() {
-                    for parent in [record.parent_a, record.parent_b] {
-                        // §4.5: a policy-rejected parent is permanently
-                        // unavailable — do not chase it; the record will
-                        // be rejected transitively when it arrives.
-                        if parent != ZERO_HASH
-                            && !inv.contains(&parent)
-                            && !inv.is_pow_rejected(&parent)
-                            && !pending.contains_key(&parent)
-                            && requested.insert(parent)
-                        {
-                            wanted.push_back(parent);
-                        }
-                    }
-                }
-            }
-        }
-
-        if outcome.capped || hit_tip_cap {
+        // Puller hardening (§6.6): endless fabricated hash pages cannot
+        // balloon the request set past this bound. On overflow the sync
+        // aborts — the remainder is left for the next cycle.
+        if chased >= MAX_SYNC_HASHES {
             outcome.capped = true;
-            break;
+            return Ok(outcome);
         }
-        if tip_count < frame::MAX_TIP_HASHES {
+        if page_count < frame::MAX_HASH_BATCH {
             break; // short page: the iteration is complete
         }
-        let last = last_tip.expect("a full page is non-empty");
+        let last = last.expect("a full page is non-empty");
         if last == cursor {
             break; // no forward progress: misbehaving peer
         }
         cursor = last;
     }
 
-    outcome.unresolved = pending.len();
+    // Fetch missing records (§6.6): batches of MAX_CLAIM_BATCH hashes →
+    // raw 256-byte records → insert. Each record is judged on its own
+    // difficulty and validity (§4.2); refused hashes feed the hint. The
+    // hash cap above bounds the whole phase, because every record is
+    // fetched only by a requested hash.
+    while !wanted.is_empty() {
+        let take = wanted.len().min(frame::MAX_CLAIM_BATCH);
+        let batch: Vec<[u8; 32]> = (0..take)
+            .map(|_| wanted.pop_front().expect("non-empty"))
+            .collect();
+        let payload = proto::encode_get_claims(&batch)?;
+        let (op, resp) = client.request(opcode::GET_CLAIMS, &payload).await?;
+        if op != opcode::CLAIMS_RESP {
+            return Err(unexpected(opcode::CLAIMS_RESP, op, resp));
+        }
+        let records = proto::decode_claims_resp(&resp)?;
+        // Puller hardening (§6.6): only records whose hash we asked
+        // for enter the pipeline; anything else a peer pushes is
+        // dropped and counted.
+        let records: Vec<ClaimRecord> = records
+            .into_iter()
+            .filter(|record| {
+                let known = requested.contains(&record.record_hash());
+                if !known {
+                    outcome.rejected += 1;
+                }
+                known
+            })
+            .collect();
+        outcome.fetched += records.len();
+        {
+            let mut inv = inventory.lock().await;
+            for record in records {
+                match inv.insert(record) {
+                    Ok(uws_core::dag::InsertOutcome::Duplicate) => {}
+                    Ok(_) => outcome.inserted += 1,
+                    Err(_) => outcome.rejected += 1,
+                }
+            }
+        }
+    }
+
     Ok(outcome)
 }
 
@@ -231,10 +185,10 @@ pub async fn pull_endpoint_records(
     Ok(applied)
 }
 
-/// One full gossip cycle against every configured peer: sync the DAG,
-/// then pull endpoint records for every block the inventory now knows.
-/// Default per-peer I/O timeout for one gossip cycle (§6.6): a peer that
-/// stalls is skipped and retried next cycle.
+/// One full gossip cycle against every configured peer: sync the record
+/// set, then pull endpoint records for every block the inventory now
+/// knows. Default per-peer I/O timeout for one gossip cycle (§6.6): a
+/// peer that stalls is skipped and retried next cycle.
 pub const GOSSIP_PEER_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub async fn gossip_cycle(
@@ -257,18 +211,18 @@ pub async fn gossip_cycle_with_timeout(
     let mut total = SyncOutcome::default();
     let mut applied = 0;
     for peer in peers {
-        // One bounded attempt per peer: connect, sync the DAG, pull
-        // endpoints — all under the I/O timeout (§6.6).
+        // One bounded attempt per peer: connect, sync the record set,
+        // pull endpoints — all under the I/O timeout (§6.6).
         let attempt = async {
             let mut client = Client::connect_unverified(*peer, own_key).await?;
-            let outcome = sync_dag(&mut client, inventory).await?;
+            let outcome = sync_records(&mut client, inventory).await?;
             let blocks = inventory.lock().await.known_blocks();
             let applied = pull_endpoint_records(&mut client, &blocks, inventory, endpoints).await;
-            // §6.6 tip push: hand the peer our own claim's tip so its
-            // sync can discover us even when it does not list us as a
-            // peer. Fire and forget — the receiver accepts an
-            // unsolicited TIPS_RESP without replying.
-            let own_tip = {
+            // §6.6 announce push: hand the peer our own record hash so
+            // its sync can discover us even when it does not list us as
+            // a peer. Fire and forget — the receiver accepts an
+            // unsolicited ANNOUNCE_RECORDS without replying.
+            let own_hash = {
                 let public_key = own_key.verifying_key().to_bytes();
                 inventory
                     .lock()
@@ -276,8 +230,8 @@ pub async fn gossip_cycle_with_timeout(
                     .record_from(&public_key)
                     .map(|record| record.record_hash())
             };
-            if let Some(tip) = own_tip {
-                let _ = push_tip(&mut client, tip).await;
+            if let Some(hash) = own_hash {
+                let _ = announce_records(&mut client, &[hash]).await;
             }
             // §5.1: announce our own Endpoint Record so the peer's
             // resolver cache learns our route without polling
@@ -299,19 +253,19 @@ pub async fn gossip_cycle_with_timeout(
         total.fetched += outcome.fetched;
         total.inserted += outcome.inserted;
         total.rejected += outcome.rejected;
-        total.unresolved += outcome.unresolved;
-        total.tips += outcome.tips;
+        total.hashes += outcome.hashes;
         total.capped |= outcome.capped;
         applied += applied_now.unwrap_or(0);
     }
     (total, applied)
 }
 
-/// Push one freshly minted tip to the peer as unsolicited `TIPS_RESP`
-/// gossip (§6.6). The peer does not answer on this session.
-pub async fn push_tip(client: &mut Client, tip: [u8; 32]) -> Result<(), NetError> {
-    let payload = proto::encode_tips_resp(&[tip])?;
-    client.send(opcode::TIPS_RESP, &payload).await
+/// Push record hashes to the peer as unsolicited `ANNOUNCE_RECORDS`
+/// gossip (§6.6). The peer does not answer on this session; it pulls
+/// unknown hashes with its own `GET_CLAIMS` session.
+pub async fn announce_records(client: &mut Client, hashes: &[[u8; 32]]) -> Result<(), NetError> {
+    let payload = proto::encode_hashes_resp(hashes)?;
+    client.send(opcode::ANNOUNCE_RECORDS, &payload).await
 }
 
 /// Push a cached Endpoint Record to the peer as an unsolicited

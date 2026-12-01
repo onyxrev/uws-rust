@@ -79,8 +79,7 @@ async fn spawn_node_with_pow(tag: &str, seed: u8, max_den: u64, min_pow: u32) ->
     let block = uws_core::claim::derive_block(&signing_key.verifying_key().to_bytes());
     let mut inventory = Inventory::with_min_pow(min_pow);
     let mut claim = ClaimRecord {
-        parent_a: ZERO_HASH,
-        parent_b: ZERO_HASH,
+        seq: 0,
         block,
         public_key: signing_key.verifying_key().to_bytes(),
         pow_nonce: 0,
@@ -145,8 +144,7 @@ async fn announced_endpoint_record_uses_the_override() {
     let block = uws_core::claim::derive_block(&signing_key.verifying_key().to_bytes());
     let mut inventory = Inventory::new();
     let mut claim = ClaimRecord {
-        parent_a: ZERO_HASH,
-        parent_b: ZERO_HASH,
+        seq: 0,
         block,
         public_key: signing_key.verifying_key().to_bytes(),
         pow_nonce: 0,
@@ -472,8 +470,7 @@ async fn gossip_pulls_verified_endpoint_records_between_nodes() {
     {
         let mut inv = node_a.inventory.lock().await;
         let mut claim = ClaimRecord {
-            parent_a: ZERO_HASH,
-            parent_b: ZERO_HASH,
+            seq: 0,
             block: node_b.block,
             public_key: node_b.signing_key.verifying_key().to_bytes(),
             pow_nonce: 1,
@@ -539,8 +536,7 @@ async fn gossip_pulls_verified_endpoint_records_between_nodes() {
 async fn learn_claim(node: &Node, other: &Node) {
     let mut inv = node.inventory.lock().await;
     let mut claim = ClaimRecord {
-        parent_a: ZERO_HASH,
-        parent_b: ZERO_HASH,
+        seq: 0,
         block: other.block,
         public_key: other.signing_key.verifying_key().to_bytes(),
         pow_nonce: 1,
@@ -735,7 +731,8 @@ async fn gossip_cycle_announces_the_own_endpoint_record() {
 async fn sync_rejects_below_threshold_claims_and_never_rerequests() {
     // §4.5/§6.6: B enforces a claim threshold above A's claim
     // difficulty, so A's claim is rejected once — and its hash is
-    // remembered: the second cycle does not fetch it again.
+    // remembered as a fetch-suppression hint: the second cycle does
+    // not fetch it again.
     let node_a = spawn_node("pow-sync-a", 60, 32).await;
     let a_difficulty = {
         let inv = node_a.inventory.lock().await;
@@ -751,15 +748,15 @@ async fn sync_rejects_below_threshold_claims_and_never_rerequests() {
     .expect("timeout")
     .expect("connect");
 
-    // First cycle: A's tip is reported, fetched once, and rejected.
+    // First cycle: A's hash is reported, fetched once, and rejected.
     let first = timeout(
         TEST_TIMEOUT,
-        gossip::sync_dag(&mut client, &node_b.inventory),
+        gossip::sync_records(&mut client, &node_b.inventory),
     )
     .await
     .expect("timeout")
     .expect("sync");
-    assert_eq!(first.tips, 1, "{first:?}");
+    assert_eq!(first.hashes, 1, "{first:?}");
     assert_eq!(first.fetched, 1, "{first:?}");
     assert_eq!(first.rejected, 1, "{first:?}");
     assert_eq!(first.inserted, 0, "{first:?}");
@@ -767,18 +764,19 @@ async fn sync_rejects_below_threshold_claims_and_never_rerequests() {
         let inv = node_b.inventory.lock().await;
         assert_eq!(inv.len(), 1, "only B's own claim");
         assert!(inv.owner(node_a.block).is_none());
+        assert!(inv.owner_hash(node_a.block).is_none());
     }
 
-    // Second cycle: the tip is still reported by A, but B remembers the
-    // rejection and never re-requests it (§6.6).
+    // Second cycle: the hash is still reported by A, but B remembers
+    // the rejection and never re-requests it (§6.6).
     let second = timeout(
         TEST_TIMEOUT,
-        gossip::sync_dag(&mut client, &node_b.inventory),
+        gossip::sync_records(&mut client, &node_b.inventory),
     )
     .await
     .expect("timeout")
     .expect("sync");
-    assert_eq!(second.tips, 1, "{second:?}");
+    assert_eq!(second.hashes, 1, "{second:?}");
     assert_eq!(second.fetched, 0, "{second:?}");
     assert_eq!(second.rejected, 0, "{second:?}");
 
@@ -787,13 +785,13 @@ async fn sync_rejects_below_threshold_claims_and_never_rerequests() {
 }
 
 #[tokio::test]
-async fn sync_rejects_descendants_of_policy_rejected_claims() {
-    // §4.5 transitive rejection over the wire: A's claim is below B's
-    // threshold, and A holds a legitimately mined child of it. B
-    // rejects the parent (cycle 1, leaving the child unresolved), then
-    // rejects the child by ancestry (cycle 2) and remembers it, and
-    // never fetches either again (cycle 3).
-    let node_a = spawn_node("pow-child-a", 62, 32).await;
+async fn sync_judges_records_in_isolation() {
+    // §4: the record set carries no structural linkage, so a peer's
+    // below-threshold record cannot taint any other record. B rejects
+    // A's under-difficulty claim on its own difficulty while accepting
+    // A's other, properly ground record — and the two outcomes never
+    // interact across cycles (§4.5 per-record policy).
+    let node_a = spawn_node("isolation-a", 62, 32).await;
     let (a_claim_hash, a_difficulty) = {
         let inv = node_a.inventory.lock().await;
         let claim = inv.owner(node_a.block).expect("own claim");
@@ -801,32 +799,30 @@ async fn sync_rejects_descendants_of_policy_rejected_claims() {
     };
     let threshold = a_difficulty + 8;
 
-    // A mined child of A's claim, claiming its own derived block, so
-    // A's single tip is the child.
-    let child_key = key(63);
-    let mut child = ClaimRecord {
-        parent_a: a_claim_hash,
-        parent_b: ZERO_HASH,
-        block: uws_core::claim::derive_block(&child_key.verifying_key().to_bytes()),
-        public_key: child_key.verifying_key().to_bytes(),
+    // A second record from an unrelated key, ground above B's threshold.
+    let good_key = key(63);
+    let mut good = ClaimRecord {
+        seq: 0,
+        block: uws_core::claim::derive_block(&good_key.verifying_key().to_bytes()),
+        public_key: good_key.verifying_key().to_bytes(),
         pow_nonce: 0,
         previous: None,
         next: None,
         mirror_id: None,
         signature: [0; 64],
     };
-    child
-        .mine_pow(&child_key, threshold)
+    good.mine_pow(&good_key, threshold)
         .expect("grind above B's threshold");
-    let child_hash = child.record_hash();
+    let good_hash = good.record_hash();
+    let good_block = good.block;
     node_a
         .inventory
         .lock()
         .await
-        .insert(child)
-        .expect("A accepts its own child (threshold 0)");
+        .insert(good)
+        .expect("A accepts its own record (threshold 0)");
 
-    let node_b = spawn_node_with_pow("pow-child-b", 64, 32, threshold).await;
+    let node_b = spawn_node_with_pow("isolation-b", 64, 32, threshold).await;
     let mut client = timeout(
         TEST_TIMEOUT,
         Client::connect_unverified(node_a.handle.addr, &node_b.signing_key),
@@ -835,40 +831,41 @@ async fn sync_rejects_descendants_of_policy_rejected_claims() {
     .expect("timeout")
     .expect("connect");
 
-    // Cycle 1: B fetches A's tip (the child) and chases its parent. The
-    // parent is rejected below threshold, and ingest's dependency retry
-    // then rejects the child by ancestry in the same pass — both hashes
-    // are remembered.
+    // Cycle 1: both hashes are reported; B accepts the ground record
+    // and rejects the below-threshold one — independently.
     let first = timeout(
         TEST_TIMEOUT,
-        gossip::sync_dag(&mut client, &node_b.inventory),
+        gossip::sync_records(&mut client, &node_b.inventory),
     )
     .await
     .expect("timeout")
     .expect("sync");
-    assert_eq!(first.tips, 1, "{first:?}");
-    assert_eq!(first.fetched, 2, "{first:?}"); // the child and its parent
-    assert_eq!(first.rejected, 2, "{first:?}"); // parent below threshold, child by ancestry
-    assert_eq!(first.unresolved, 0, "{first:?}");
+    assert_eq!(first.hashes, 2, "{first:?}");
+    assert_eq!(first.fetched, 2, "{first:?}");
+    assert_eq!(first.inserted, 1, "{first:?}"); // the ground record
+    assert_eq!(first.rejected, 1, "{first:?}"); // the below-threshold one
 
-    // Cycle 2: both hashes are remembered; nothing is fetched at all.
+    // Cycle 2: one hash is known, one is remembered as refused;
+    // nothing is fetched again (§6.6 fetch-suppression).
     let second = timeout(
         TEST_TIMEOUT,
-        gossip::sync_dag(&mut client, &node_b.inventory),
+        gossip::sync_records(&mut client, &node_b.inventory),
     )
     .await
     .expect("timeout")
     .expect("sync");
-    assert_eq!(second.tips, 1, "{second:?}");
+    assert_eq!(second.hashes, 2, "{second:?}");
     assert_eq!(second.fetched, 0, "{second:?}");
     assert_eq!(second.rejected, 0, "{second:?}");
 
-    // B's inventory holds only its own claim; both hashes are remembered.
+    // B's inventory: own claim + the good record; the refused hash is
+    // remembered as a hint.
     {
         let inv = node_b.inventory.lock().await;
-        assert_eq!(inv.len(), 1);
+        assert_eq!(inv.len(), 2);
+        assert!(inv.owner(good_block).is_some());
         assert!(inv.is_pow_rejected(&a_claim_hash));
-        assert!(inv.is_pow_rejected(&child_hash));
+        assert!(!inv.is_pow_rejected(&good_hash));
     }
 
     node_a.handle.shutdown().await;
@@ -891,7 +888,7 @@ async fn sync_accepts_claims_meeting_the_threshold() {
     .expect("connect");
     let outcome = timeout(
         TEST_TIMEOUT,
-        gossip::sync_dag(&mut client_b, &node_b.inventory),
+        gossip::sync_records(&mut client_b, &node_b.inventory),
     )
     .await
     .expect("timeout")
@@ -909,7 +906,7 @@ async fn sync_accepts_claims_meeting_the_threshold() {
     .expect("connect");
     let outcome = timeout(
         TEST_TIMEOUT,
-        gossip::sync_dag(&mut client_a, &node_a.inventory),
+        gossip::sync_records(&mut client_a, &node_a.inventory),
     )
     .await
     .expect("timeout")
@@ -1171,21 +1168,19 @@ async fn gossip_to_a_dead_peer_is_an_error() {
     );
 }
 
-/// Build a chain of `len` claims on distinct blocks, all signed by the
-/// node's key, and insert them into the node's inventory. Returns the
-/// hashes oldest-first.
-async fn insert_claim_chain(node: &Node, len: usize) -> Vec<[u8; 32]> {
+/// Build a batch of `len` claims on distinct blocks with distinct keys —
+/// each record valid in isolation (§4) — and insert them into the node's
+/// inventory. Returns the hashes in insertion order.
+async fn insert_claim_batch(node: &Node, len: usize) -> Vec<[u8; 32]> {
     let mut hashes = Vec::new();
-    let mut parent = ZERO_HASH;
     let mut inv = node.inventory.lock().await;
     for i in 0..len {
-        // Each chain record is its own identity: its own key, and therefore
+        // Each record is its own identity: its own key, and therefore
         // its own self-certifying block (§3.3).
         let claim_key = SigningKey::from_bytes(&[90 + i as u8; 32]);
         let block = uws_core::claim::derive_block(&claim_key.verifying_key().to_bytes());
         let mut claim = ClaimRecord {
-            parent_a: parent,
-            parent_b: ZERO_HASH,
+            seq: i as u64,
             block,
             public_key: claim_key.verifying_key().to_bytes(),
             pow_nonce: i as u64,
@@ -1195,106 +1190,113 @@ async fn insert_claim_chain(node: &Node, len: usize) -> Vec<[u8; 32]> {
             signature: [0; 64],
         };
         claim.sign(&claim_key);
-        parent = claim.record_hash();
-        hashes.push(parent);
+        hashes.push(claim.record_hash());
         inv.insert(claim).expect("valid claim");
     }
     hashes
 }
 
 #[tokio::test]
-async fn dag_sync_fetches_chains_recursively() {
-    let node = spawn_node("sync-chain", 20, 32).await;
-    // The node already claims its own block; add a 3-record chain.
-    let chain = insert_claim_chain(&node, 3).await;
+async fn record_sync_fetches_the_full_set() {
+    let node = spawn_node("sync-set", 20, 32).await;
+    // The node already claims its own block; add three more records.
+    let batch = insert_claim_batch(&node, 3).await;
 
     let mut client = connect(&node).await;
     let puller = tokio::sync::Mutex::new(Inventory::new());
-    let outcome = timeout(TEST_TIMEOUT, gossip::sync_dag(&mut client, &puller))
+    let outcome = timeout(TEST_TIMEOUT, gossip::sync_records(&mut client, &puller))
         .await
         .expect("timeout")
         .expect("sync");
 
-    // Two tips (the node's own claim and the chain head), four records.
-    assert_eq!(outcome.tips, 2, "{outcome:?}");
+    // The full set: the node's claim plus three records — every record
+    // is a sync entry (§6.6), and each arrives as one 256-byte fetch.
+    assert_eq!(outcome.hashes, 4, "{outcome:?}");
     assert_eq!(outcome.fetched, 4, "{outcome:?}");
     assert_eq!(outcome.inserted, 4, "{outcome:?}");
     assert_eq!(outcome.rejected, 0);
-    assert_eq!(outcome.unresolved, 0);
 
-    // The pulled DAG has the full topology, oldest-first ancestry intact.
+    // The pulled set matches the peer's exactly (set reconciliation).
     let inv = puller.lock().await;
-    assert!(inv.is_ancestor(chain[0], chain[2]));
-    let head_block = inv.record(&chain[2]).expect("chain head synced").block;
+    assert_eq!(inv.len(), 4);
     assert_eq!(
-        inv.owner(head_block).map(|r| r.record_hash()),
-        Some(chain[2])
+        inv.record_hashes(),
+        node.inventory.lock().await.record_hashes()
     );
-    assert_eq!(inv.tips(), {
-        let mut t = vec![chain[2]];
-        // The node's own claim is the other tip.
-        let own = inv
-            .owner(node.block)
-            .map(|r| r.record_hash())
-            .expect("own claim synced");
-        t.push(own);
-        t.sort_unstable();
-        t
-    });
+    for hash in &batch {
+        assert!(inv.contains(hash), "record {hash:?} synced");
+        let block = inv.record(hash).expect("synced").block;
+        assert_eq!(
+            inv.owner(block).map(|r| r.record_hash()),
+            Some(*hash),
+            "authority for {block:?} is the synced record"
+        );
+    }
+    assert!(inv.owner(node.block).is_some(), "own claim synced");
     node.handle.shutdown().await;
 }
 
 #[tokio::test]
-async fn get_tips_reports_dag_tips_only() {
+async fn get_hashes_reports_the_full_set_with_pagination() {
     let node = spawn_node("sync-tips", 21, 32).await;
-    let chain = insert_claim_chain(&node, 3).await;
+    let _batch = insert_claim_batch(&node, 3).await;
     let mut client = connect(&node).await;
 
     // A new iteration starts at the zero cursor.
     let (op, payload) = timeout(
         TEST_TIMEOUT,
-        client.request(opcode::GET_TIPS, &crate::proto::encode_get_tips(&ZERO_HASH)),
+        client.request(
+            opcode::GET_HASHES,
+            &crate::proto::encode_get_hashes(&ZERO_HASH),
+        ),
     )
     .await
     .expect("timeout")
     .expect("reply");
-    assert_eq!(op, opcode::TIPS_RESP);
-    let tips = crate::proto::decode_tips_resp(&payload).unwrap();
-    // Tips: the chain head and the node's own claim — never interior nodes.
-    assert_eq!(tips.len(), 2);
-    assert!(tips.contains(&chain[2]));
-    assert!(!tips.contains(&chain[0]));
-    assert!(!tips.contains(&chain[1]));
+    assert_eq!(op, opcode::HASHES);
+    let hashes = crate::proto::decode_hashes_resp(&payload).unwrap();
+    // The full record set (§6.6): every record, sorted ascending.
+    assert_eq!(hashes.len(), 4);
+    assert_eq!(hashes, node.inventory.lock().await.record_hashes());
 
-    // Cursor pagination: a cursor at the highest tip yields nothing,
+    // Cursor pagination: a cursor at the highest hash yields nothing,
     // and a cursor below it yields the remainder.
-    let highest = *tips.iter().max().unwrap();
-    let lowest = *tips.iter().min().unwrap();
+    let highest = *hashes.iter().max().unwrap();
+    let lowest = *hashes.iter().min().unwrap();
     let (op, payload) = timeout(
         TEST_TIMEOUT,
-        client.request(opcode::GET_TIPS, &crate::proto::encode_get_tips(&highest)),
+        client.request(
+            opcode::GET_HASHES,
+            &crate::proto::encode_get_hashes(&highest),
+        ),
     )
     .await
     .expect("timeout")
     .expect("reply");
-    assert_eq!(op, opcode::TIPS_RESP);
-    assert!(crate::proto::decode_tips_resp(&payload).unwrap().is_empty());
+    assert_eq!(op, opcode::HASHES);
+    assert!(crate::proto::decode_hashes_resp(&payload)
+        .unwrap()
+        .is_empty());
     let (op, payload) = timeout(
         TEST_TIMEOUT,
-        client.request(opcode::GET_TIPS, &crate::proto::encode_get_tips(&lowest)),
+        client.request(
+            opcode::GET_HASHES,
+            &crate::proto::encode_get_hashes(&lowest),
+        ),
     )
     .await
     .expect("timeout")
     .expect("reply");
-    assert_eq!(op, opcode::TIPS_RESP);
+    assert_eq!(op, opcode::HASHES);
+    // Everything strictly above the lowest hash, in ascending order.
     assert_eq!(
-        crate::proto::decode_tips_resp(&payload).unwrap(),
-        vec![highest]
+        crate::proto::decode_hashes_resp(&payload).unwrap(),
+        hashes.iter().skip(1).cloned().collect::<Vec<_>>()
     );
 
     // A malformed cursor (empty payload) is a semantic error, and the
     // session survives it (§6.4).
-    let (op, payload) = timeout(TEST_TIMEOUT, client.request(opcode::GET_TIPS, &[]))
+    let (op, payload) = timeout(TEST_TIMEOUT, client.request(opcode::GET_HASHES, &[]))
         .await
         .expect("timeout")
         .expect("reply");
@@ -1317,8 +1319,7 @@ async fn insert_genesis_claims(node: &Node, count: usize) {
         let claim_key = SigningKey::from_bytes(&[(i % 256) as u8; 32]);
         let block = uws_core::claim::derive_block(&claim_key.verifying_key().to_bytes());
         let mut claim = ClaimRecord {
-            parent_a: ZERO_HASH,
-            parent_b: ZERO_HASH,
+            seq: 0,
             block,
             public_key: claim_key.verifying_key().to_bytes(),
             pow_nonce: i as u64,
@@ -1333,57 +1334,49 @@ async fn insert_genesis_claims(node: &Node, count: usize) {
 }
 
 #[tokio::test]
-async fn tip_pagination_reaches_every_tip() {
-    // A flat DAG with more tips than one TIPS_RESP page (2,047): the
-    // puller must walk the pages and fetch every claim (§6.6), instead
-    // of silently losing everything past the first page.
+async fn hash_pagination_reaches_every_record() {
+    // A record set larger than one HASHES page (2,047): the puller must
+    // walk the pages and fetch every record (§6.6), instead of silently
+    // losing everything past the first page.
     let node = spawn_node("sync-pages", 26, 32).await;
-    // 2,050 roots + the node's own claim = 2,051 tips: 2,047 + 4.
+    // 2,050 records + the node's own claim = 2,051: 2,047 + 4.
     insert_genesis_claims(&node, 2050).await;
 
     let mut client = connect(&node).await;
     let puller = tokio::sync::Mutex::new(Inventory::new());
-    let outcome = timeout(TEST_TIMEOUT * 4, gossip::sync_dag(&mut client, &puller))
+    let outcome = timeout(TEST_TIMEOUT * 4, gossip::sync_records(&mut client, &puller))
         .await
         .expect("timeout")
         .expect("sync");
-    assert_eq!(outcome.tips, 2051, "{outcome:?}");
+    assert_eq!(outcome.hashes, 2051, "{outcome:?}");
     assert_eq!(outcome.inserted, 2051, "{outcome:?}");
     assert_eq!(outcome.rejected, 0);
-    assert_eq!(outcome.unresolved, 0);
     assert!(!outcome.capped);
     assert_eq!(puller.lock().await.len(), 2051);
     node.handle.shutdown().await;
 }
 
 #[tokio::test]
-async fn sync_caps_endless_tip_pages() {
-    // A hostile peer keeps serving full 2,047-hash tip pages of
-    // fabricated hashes and never any records: the puller stops after
-    // MAX_SYNC_TIPS unknown tips and reports `capped` (§6.6 puller
-    // hardening), without looping or ballooning the request set.
-    let pages = gossip::MAX_SYNC_TIPS.div_ceil(frame::MAX_TIP_HASHES);
+async fn sync_caps_endless_hash_pages() {
+    // A hostile peer keeps serving full 2,047-hash pages of fabricated
+    // hashes: the puller stops after MAX_SYNC_HASHES unknown hashes and
+    // reports `capped` (§6.6 puller hardening), aborting the sync
+    // without looping or ballooning the request set.
+    let pages = gossip::MAX_SYNC_HASHES.div_ceil(frame::MAX_HASH_BATCH);
     let mut rounds: Vec<Vec<(u8, Vec<u8>)>> = Vec::new();
     for page in 0..pages {
-        let hashes: Vec<[u8; 32]> = (0..frame::MAX_TIP_HASHES)
+        let hashes: Vec<[u8; 32]> = (0..frame::MAX_HASH_BATCH)
             .map(|i| {
                 let mut hash = [0u8; 32];
                 hash[..8]
-                    .copy_from_slice(&((page * frame::MAX_TIP_HASHES + i) as u64).to_le_bytes());
+                    .copy_from_slice(&((page * frame::MAX_HASH_BATCH + i) as u64).to_le_bytes());
                 hash
             })
             .collect();
         rounds.push(vec![(
-            opcode::TIPS_RESP,
-            crate::proto::encode_tips_resp(&hashes).unwrap(),
+            opcode::HASHES,
+            crate::proto::encode_hashes_resp(&hashes).unwrap(),
         )]);
-        // A full page of 2,047 unknown tips drains as 9 claim batches.
-        for _ in 0..9 {
-            rounds.push(vec![(
-                opcode::CLAIMS_RESP,
-                crate::proto::encode_claims_resp(&[]).unwrap(),
-            )]);
-        }
     }
     let (addr, _) = scripted_peer(rounds).await;
     let mut client = timeout(TEST_TIMEOUT, Client::connect_unverified(addr, &key(66)))
@@ -1391,12 +1384,12 @@ async fn sync_caps_endless_tip_pages() {
         .expect("timeout")
         .expect("connect");
     let puller = tokio::sync::Mutex::new(Inventory::new());
-    let outcome = timeout(TEST_TIMEOUT * 8, gossip::sync_dag(&mut client, &puller))
+    let outcome = timeout(TEST_TIMEOUT * 8, gossip::sync_records(&mut client, &puller))
         .await
         .expect("timeout")
         .expect("sync");
     assert!(outcome.capped, "{outcome:?}");
-    assert_eq!(outcome.tips, pages * frame::MAX_TIP_HASHES);
+    assert_eq!(outcome.hashes, pages * frame::MAX_HASH_BATCH);
     assert_eq!(outcome.inserted, 0);
     assert_eq!(outcome.rejected, 0);
     assert_eq!(puller.lock().await.len(), 0);
@@ -1455,16 +1448,20 @@ async fn get_claims_rejects_batches_beyond_the_cap() {
 }
 
 #[tokio::test]
-async fn unsolicited_tips_response_keeps_the_session_alive() {
+async fn announce_records_push_keeps_the_session_alive() {
     let node = spawn_node("sync-push", 24, 32).await;
     let mut client = connect(&node).await;
 
-    // A freshly minted tip is pushed unsolicited (§6.6): no reply, no error.
-    let chain = insert_claim_chain(&node, 1).await;
-    timeout(TEST_TIMEOUT, gossip::push_tip(&mut client, chain[0]))
-        .await
-        .expect("timeout")
-        .expect("push");
+    // A freshly recorded claim's hash is pushed unsolicited (§6.6): no
+    // reply, no error, session usable.
+    let hashes = insert_claim_batch(&node, 1).await;
+    timeout(
+        TEST_TIMEOUT,
+        gossip::announce_records(&mut client, &[hashes[0]]),
+    )
+    .await
+    .expect("timeout")
+    .expect("push");
 
     // The session still serves requests afterwards.
     let describe = timeout(TEST_TIMEOUT, client.describe())
@@ -1473,11 +1470,14 @@ async fn unsolicited_tips_response_keeps_the_session_alive() {
         .expect("describe");
     assert!(describe.contains(&format!("\"block\":[{},{}]", node.block.x, node.block.y)));
 
-    // A malformed TIPS_RESP is a semantic error, not a silent pass.
-    timeout(TEST_TIMEOUT, client.send(opcode::TIPS_RESP, &[0xFF, 0x00]))
-        .await
-        .expect("timeout")
-        .expect("send");
+    // A malformed ANNOUNCE_RECORDS is a semantic error, not a silent pass.
+    timeout(
+        TEST_TIMEOUT,
+        client.send(opcode::ANNOUNCE_RECORDS, &[0xFF, 0x00]),
+    )
+    .await
+    .expect("timeout")
+    .expect("send");
     let (op, payload) = timeout(TEST_TIMEOUT, client.recv())
         .await
         .expect("timeout")
@@ -1489,7 +1489,7 @@ async fn unsolicited_tips_response_keeps_the_session_alive() {
 }
 
 /// A scripted peer: consumes one request, then answers with the frames of
-/// the next round. Used to exercise sync_dag against misbehaving peers.
+/// the next round. Used to exercise sync_records against misbehaving peers.
 async fn scripted_peer(rounds: Vec<Vec<(u8, Vec<u8>)>>) -> (std::net::SocketAddr, SigningKey) {
     let server_key = key(80);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1516,66 +1516,11 @@ async fn scripted_peer(rounds: Vec<Vec<(u8, Vec<u8>)>>) -> (std::net::SocketAddr
 }
 
 #[tokio::test]
-async fn sync_reports_unresolvable_parents() {
-    // A peer serving a valid record whose parent it does not have: the
-    // puller requests the parent, gets nothing, and reports one
-    // unresolved record (§6.6 recursive parent fetch).
-    let orphan = {
-        let orphan_key = key(80);
-        let mut record = ClaimRecord {
-            parent_a: [0x07; 32],
-            parent_b: ZERO_HASH,
-            block: uws_core::claim::derive_block(&orphan_key.verifying_key().to_bytes()),
-            public_key: orphan_key.verifying_key().to_bytes(),
-            pow_nonce: 1,
-            previous: None,
-            next: None,
-            mirror_id: None,
-            signature: [0; 64],
-        };
-        record.sign(&orphan_key);
-        record
-    };
-    let tip = orphan.record_hash();
-    let rounds = vec![
-        vec![(
-            opcode::TIPS_RESP,
-            crate::proto::encode_tips_resp(&[tip]).unwrap(),
-        )],
-        vec![(
-            opcode::CLAIMS_RESP,
-            crate::proto::encode_claims_resp(std::slice::from_ref(&orphan)).unwrap(),
-        )],
-        vec![(
-            opcode::CLAIMS_RESP,
-            crate::proto::encode_claims_resp(&[]).unwrap(),
-        )],
-    ];
-    let (addr, _peer_key) = scripted_peer(rounds).await;
-    let mut client = timeout(TEST_TIMEOUT, Client::connect_unverified(addr, &key(81)))
-        .await
-        .expect("timeout")
-        .expect("connect");
-    let puller = tokio::sync::Mutex::new(Inventory::new());
-    let outcome = timeout(TEST_TIMEOUT, gossip::sync_dag(&mut client, &puller))
-        .await
-        .expect("timeout")
-        .expect("sync");
-    assert_eq!(outcome.tips, 1);
-    assert_eq!(outcome.fetched, 1);
-    assert_eq!(outcome.inserted, 0);
-    assert_eq!(outcome.rejected, 0);
-    assert_eq!(outcome.unresolved, 1, "{outcome:?}");
-    assert_eq!(puller.lock().await.len(), 0);
-}
-
-#[tokio::test]
 async fn sync_rejects_forged_records() {
     // A peer pushing a record that does not verify: dropped and counted,
     // never inserted (§6.6: hostile peers cannot forge claims).
     let mut forged = ClaimRecord {
-        parent_a: ZERO_HASH,
-        parent_b: ZERO_HASH,
+        seq: 0,
         block: uws_core::claim::derive_block(&key(80).verifying_key().to_bytes()),
         public_key: key(80).verifying_key().to_bytes(),
         pow_nonce: 1,
@@ -1589,8 +1534,8 @@ async fn sync_rejects_forged_records() {
     let tip = forged.record_hash();
     let rounds = vec![
         vec![(
-            opcode::TIPS_RESP,
-            crate::proto::encode_tips_resp(&[tip]).unwrap(),
+            opcode::HASHES,
+            crate::proto::encode_hashes_resp(&[tip]).unwrap(),
         )],
         vec![(
             opcode::CLAIMS_RESP,
@@ -1603,19 +1548,18 @@ async fn sync_rejects_forged_records() {
         .expect("timeout")
         .expect("connect");
     let puller = tokio::sync::Mutex::new(Inventory::new());
-    let outcome = timeout(TEST_TIMEOUT, gossip::sync_dag(&mut client, &puller))
+    let outcome = timeout(TEST_TIMEOUT, gossip::sync_records(&mut client, &puller))
         .await
         .expect("timeout")
         .expect("sync");
     assert_eq!(outcome.rejected, 1, "{outcome:?}");
     assert_eq!(outcome.inserted, 0);
-    assert_eq!(outcome.unresolved, 0);
     assert_eq!(puller.lock().await.len(), 0);
 }
 
 #[tokio::test]
 async fn sync_surfaces_error_replies() {
-    // A peer answering GET_TIPS with ERROR: surfaced as NetError::Server.
+    // A peer answering GET_HASHES with ERROR: surfaced as NetError::Server.
     let rounds = vec![vec![(
         opcode::ERROR,
         crate::proto::encode_error(frame::error_code::INTERNAL, "no dag here"),
@@ -1626,7 +1570,7 @@ async fn sync_surfaces_error_replies() {
         .expect("timeout")
         .expect("connect");
     let puller = tokio::sync::Mutex::new(Inventory::new());
-    let err = timeout(TEST_TIMEOUT, gossip::sync_dag(&mut client, &puller))
+    let err = timeout(TEST_TIMEOUT, gossip::sync_records(&mut client, &puller))
         .await
         .expect("timeout")
         .expect_err("error reply");
@@ -1760,8 +1704,7 @@ async fn sync_rejects_unrequested_records() {
     // A peer that pushes a record we never asked for: dropped and counted
     // (§6.6 puller hardening), never inserted.
     let mut unrequested = ClaimRecord {
-        parent_a: ZERO_HASH,
-        parent_b: ZERO_HASH,
+        seq: 0,
         block: uws_core::claim::derive_block(&key(80).verifying_key().to_bytes()),
         public_key: key(80).verifying_key().to_bytes(),
         pow_nonce: 1,
@@ -1774,8 +1717,8 @@ async fn sync_rejects_unrequested_records() {
     let tip = [0x11; 32]; // a hash we DO request
     let rounds = vec![
         vec![(
-            opcode::TIPS_RESP,
-            crate::proto::encode_tips_resp(&[tip]).unwrap(),
+            opcode::HASHES,
+            crate::proto::encode_hashes_resp(&[tip]).unwrap(),
         )],
         vec![(
             opcode::CLAIMS_RESP,
@@ -1792,7 +1735,7 @@ async fn sync_rejects_unrequested_records() {
         .expect("timeout")
         .expect("connect");
     let puller = tokio::sync::Mutex::new(Inventory::new());
-    let outcome = timeout(TEST_TIMEOUT, gossip::sync_dag(&mut client, &puller))
+    let outcome = timeout(TEST_TIMEOUT, gossip::sync_records(&mut client, &puller))
         .await
         .expect("timeout")
         .expect("sync");
@@ -1803,99 +1746,9 @@ async fn sync_rejects_unrequested_records() {
 }
 
 #[tokio::test]
-async fn sync_caps_total_ingested_records() {
-    // A hostile peer feeding an endless fabricated chain: the puller
-    // stops at MAX_SYNC_RECORDS and reports `capped` (§6.6). Each round
-    // advances the chain by one record and pushes 254 unrequested
-    // fillers; both count against the cap.
-    let rounds_needed = gossip::MAX_SYNC_RECORDS / 255 + 4;
-
-    // An endless chain: record_k.parent = hash(record_{k+1}), never
-    // resolving, so the puller keeps requesting the next link.
-    let mut chain: Vec<ClaimRecord> = Vec::with_capacity(rounds_needed + 1);
-    for i in 0..=rounds_needed {
-        let key_i = SigningKey::from_bytes(&[200 + (i % 55) as u8; 32]);
-        let block = uws_core::claim::derive_block(&key_i.verifying_key().to_bytes());
-        let parent = if i == rounds_needed {
-            [0xEE; 32] // fabricated: never available
-        } else {
-            // Filled in reverse below.
-            [0; 32]
-        };
-        let mut record = ClaimRecord {
-            parent_a: parent,
-            parent_b: ZERO_HASH,
-            block,
-            public_key: key_i.verifying_key().to_bytes(),
-            pow_nonce: 1,
-            previous: None,
-            next: None,
-            mirror_id: None,
-            signature: [0; 64],
-        };
-        record.sign(&key_i);
-        chain.push(record);
-    }
-    // Link the chain from the deepest link upwards: re-signing changes a
-    // record's hash, so each parent reference must be computed against the
-    // already-final next link.
-    for k in (0..rounds_needed).rev() {
-        let next_hash = chain[k + 1].record_hash();
-        let key_k = SigningKey::from_bytes(&[200 + (k % 55) as u8; 32]);
-        let mut record = chain[k].clone();
-        record.parent_a = next_hash;
-        record.sign(&key_k);
-        chain[k] = record;
-    }
-    let tip = chain[0].record_hash();
-
-    // One unrequested filler record, cloned 254 times per round.
-    let mut filler = ClaimRecord {
-        parent_a: ZERO_HASH,
-        parent_b: ZERO_HASH,
-        block: uws_core::claim::derive_block(&key(79).verifying_key().to_bytes()),
-        public_key: key(79).verifying_key().to_bytes(),
-        pow_nonce: 1,
-        previous: None,
-        next: None,
-        mirror_id: None,
-        signature: [0; 64],
-    };
-    filler.sign(&key(79));
-
-    let mut rounds: Vec<Vec<(u8, Vec<u8>)>> = vec![vec![(
-        opcode::TIPS_RESP,
-        crate::proto::encode_tips_resp(&[tip]).unwrap(),
-    )]];
-    for link in &chain[..rounds_needed] {
-        let mut batch = vec![link.clone()];
-        batch.extend(std::iter::repeat_n(filler.clone(), 254));
-        rounds.push(vec![(
-            opcode::CLAIMS_RESP,
-            crate::proto::encode_claims_resp(&batch).unwrap(),
-        )]);
-    }
-    let (addr, _) = scripted_peer(rounds).await;
-    let mut client = timeout(TEST_TIMEOUT, Client::connect_unverified(addr, &key(76)))
-        .await
-        .expect("timeout")
-        .expect("connect");
-    let puller = tokio::sync::Mutex::new(Inventory::new());
-    let outcome = timeout(TEST_TIMEOUT * 4, gossip::sync_dag(&mut client, &puller))
-        .await
-        .expect("timeout")
-        .expect("sync");
-    assert!(outcome.capped, "{outcome:?}");
-    assert!(
-        outcome.fetched + outcome.rejected >= gossip::MAX_SYNC_RECORDS,
-        "{outcome:?}"
-    );
-}
-
-#[tokio::test]
 async fn gossip_cycle_times_out_stalled_peers() {
     // A scripted peer that accepts and handshakes but never answers
-    // GET_TIPS: a short timeout skips it without hanging the cycle.
+    // GET_HASHES: a short timeout skips it without hanging the cycle.
     let stalled_key = key(77);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1906,7 +1759,7 @@ async fn gossip_cycle_times_out_stalled_peers() {
         let _session = crate::noise::NoiseSession::handshake_responder(&mut sock, &sk)
             .await
             .unwrap();
-        // Stall: never reply to GET_TIPS.
+        // Stall: never reply to GET_HASHES.
         std::future::pending::<()>().await;
     });
     let inventory = Arc::new(Mutex::new(Inventory::new()));
@@ -1923,7 +1776,7 @@ async fn gossip_cycle_times_out_stalled_peers() {
     )
     .await
     .expect("timeout");
-    assert_eq!(outcome.tips, 0);
+    assert_eq!(outcome.hashes, 0);
     assert_eq!(outcome.fetched, 0);
     assert_eq!(outcome.inserted, 0);
     assert_eq!(outcome.failed, 1, "the stalled peer must be counted");

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
-use uws_core::claim::{derive_block, ClaimRecord, ZERO_HASH};
+use uws_core::claim::{derive_block, ClaimRecord};
 use uws_core::coords::BlockId;
 use uws_core::dag::Inventory;
 use uws_core::ema::MAX_DEN_LIMIT;
@@ -347,14 +347,13 @@ impl GossipTask {
                             || outcome.capped
                         {
                             eprintln!(
-                                "uws gossip: peers={} tips={} fetched={} inserted={} \
-                                 rejected={} unresolved={} capped={} failed={} endpoints={}",
+                                "uws gossip: peers={} hashes={} fetched={} inserted={} \
+                                 rejected={} capped={} failed={} endpoints={}",
                                 peers.len(),
-                                outcome.tips,
+                                outcome.hashes,
                                 outcome.fetched,
                                 outcome.inserted,
                                 outcome.rejected,
-                                outcome.unresolved,
                                 outcome.capped,
                                 outcome.failed,
                                 applied
@@ -461,30 +460,58 @@ pub async fn start(args: &Args) -> Result<RunningNode, String> {
 
     let mut inventory = Inventory::with_min_pow(args.min_claim_pow);
     inventory.ingest(loaded_claims);
-    if !inventory.has_record_from(&public_key) {
-        // First run for this identity: mint the claim at the configured
-        // difficulty — the grind is one-time, so mint at the highest
-        // difficulty you will ever need (§4.5). Re-running the same data
-        // directory reuses the persisted claim — the same key always
-        // derives the same block, so re-minting would only churn tips.
+
+    // §4.2: the same key always derives the same block. On first run we
+    // mint at seq 0; on later runs we reuse the authoritative record —
+    // UNLESS the CLI metadata changed, in which case the claim is
+    // re-issued at seq + 1, the legitimate metadata-update path (§4.2,
+    // §4.3). Each record must still meet the configured difficulty on
+    // its own (§4.5), and restarts without a metadata change never
+    // re-mint.
+    let mint = |seq: u64, mirror_id: Option<[u8; 32]>| -> Result<ClaimRecord, String> {
         let mut claim = ClaimRecord {
-            parent_a: ZERO_HASH,
-            parent_b: ZERO_HASH,
+            seq,
             block,
             public_key,
             pow_nonce: 0,
             previous: None,
             next: None,
-            mirror_id: args.mirror_id,
+            mirror_id,
             signature: [0; 64],
         };
         claim
             .mine_pow(&signing_key, args.min_claim_pow)
             .map_err(|e| format!("grinding the block claim: {e}"))?;
-        inventory
-            .insert(claim.clone())
-            .map_err(|e| format!("inserting the block claim: {e}"))?;
-        claims_file.append(&claim);
+        Ok(claim)
+    };
+    match inventory
+        .record_from(&public_key)
+        .map(|auth| (auth.seq, auth.mirror_id))
+    {
+        None => {
+            // First run for this identity: mint the claim at the
+            // configured difficulty (§4.5) and persist it.
+            let claim = mint(0, args.mirror_id)?;
+            inventory
+                .insert(claim.clone())
+                .map_err(|e| format!("inserting the block claim: {e}"))?;
+            claims_file.append(&claim);
+        }
+        Some((auth_seq, auth_mirror)) if auth_mirror != args.mirror_id => {
+            // The mirror hint changed: re-issue at seq + 1 (§4.2); the
+            // superseded record remains in the set (§4).
+            let seq = auth_seq
+                .checked_add(1)
+                .ok_or("claim sequence exhausted (u64)")?;
+            let claim = mint(seq, args.mirror_id)?;
+            inventory
+                .insert(claim.clone())
+                .map_err(|e| format!("inserting the re-issued claim: {e}"))?;
+            claims_file.append(&claim);
+        }
+        Some(_) => {
+            // The persisted claim is reused unchanged.
+        }
     }
 
     let inventory = Arc::new(Mutex::new(inventory));
@@ -923,7 +950,61 @@ mod sync_tests {
     }
 
     #[tokio::test]
-    async fn peers_converge_via_dag_sync_and_endpoint_gossip() {
+    async fn changing_mirror_id_re_issues_the_claim() {
+        // §4.2: metadata updates are legitimate — the node re-issues at
+        // seq + 1 when --mirror-id changes, the superseded record stays
+        // in the set, and restarts without a change never re-mint.
+        let dir = TestDir::new("reissue");
+        let base = Args {
+            data_dir: dir.0.clone(),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            announce_addr: None,
+            mirror_id: Some([0xAB; 32]),
+            max_den: DEFAULT_MAX_DEN,
+            durability: Durability::Durable,
+            min_claim_pow: 0,
+            peers: vec![],
+        };
+        let node = start(&base).await.expect("first start");
+        let block = node.block;
+        let (h0, block) = {
+            let inv = node.inventory.lock().await;
+            let auth = inv.owner(block).expect("own claim").clone();
+            (auth.record_hash(), block)
+        };
+        assert_eq!(node.inventory.lock().await.len(), 1);
+        node.shutdown().await;
+
+        // Same data directory, mirror hint removed: re-issue at seq 1.
+        let cleared = Args {
+            mirror_id: None,
+            ..base.clone()
+        };
+        let node = start(&cleared).await.expect("start with changed metadata");
+        {
+            let inv = node.inventory.lock().await;
+            assert_eq!(inv.len(), 2, "the superseded record remains");
+            let auth = inv.owner(block).expect("own claim");
+            assert_eq!(auth.seq, 1);
+            assert_eq!(auth.mirror_id, None);
+            assert_ne!(auth.record_hash(), h0);
+            // Mirror membership followed the authority.
+            assert!(inv.mirror_group([0xAB; 32]).is_empty());
+        }
+        node.shutdown().await;
+
+        // Restart with identical flags: no further re-issue (§4.2).
+        let node = start(&cleared).await.expect("restart without change");
+        {
+            let inv = node.inventory.lock().await;
+            assert_eq!(inv.len(), 2, "no further re-mint");
+            assert_eq!(inv.owner(block).expect("own claim").seq, 1);
+        }
+        node.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn peers_converge_via_record_sync_and_endpoint_gossip() {
         let dir_a = TestDir::new("a");
         let node_a = start(&Args {
             data_dir: dir_a.0.clone(),

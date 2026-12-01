@@ -74,19 +74,28 @@ impl Client {
     }
 
     /// Read the next frame, expecting a specific opcode; an `ERROR` reply
-    /// is surfaced as `NetError::Server`.
+    /// is surfaced as `NetError::Server`. Unsolicited announce pushes
+    /// (`ANNOUNCE_RECORDS` §6.6, `ANNOUNCE_ENDPOINT` §5.2 rule 4) may
+    /// interleave with any request — they are never responses and are
+    /// skipped, so a mid-pagination push cannot be mistaken for a short
+    /// page and silently truncate an iteration.
     async fn expect(&mut self, expected: u8) -> Result<Vec<u8>, NetError> {
-        let (op, payload) = self.session.recv_frame(&mut self.stream).await?;
-        if op == opcode::ERROR {
-            let (code, detail) = proto::decode_error(&payload)?;
-            return Err(NetError::Server { code, detail });
+        loop {
+            let (op, payload) = self.session.recv_frame(&mut self.stream).await?;
+            if op == opcode::ANNOUNCE_RECORDS || op == opcode::ANNOUNCE_ENDPOINT {
+                continue;
+            }
+            if op == opcode::ERROR {
+                let (code, detail) = proto::decode_error(&payload)?;
+                return Err(NetError::Server { code, detail });
+            }
+            if op != expected {
+                return Err(NetError::Malformed(format!(
+                    "expected opcode 0x{expected:02X}, got 0x{op:02X}"
+                )));
+            }
+            return Ok(payload);
         }
-        if op != expected {
-            return Err(NetError::Malformed(format!(
-                "expected opcode 0x{expected:02X}, got 0x{op:02X}"
-            )));
-        }
-        Ok(payload)
     }
 
     /// `DESCRIBE`: the JSON node descriptor as a string (§6.5).

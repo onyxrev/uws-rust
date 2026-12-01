@@ -26,11 +26,12 @@ pub mod opcode {
     pub const CHAIN_RESP: u8 = 0x09;
     pub const RESOLVE_RESP: u8 = 0x0A;
     pub const DESCRIBE_RESP: u8 = 0x0B;
-    pub const GET_TIPS: u8 = 0x0C;
-    pub const TIPS_RESP: u8 = 0x0D;
+    pub const GET_HASHES: u8 = 0x0C;
+    pub const HASHES: u8 = 0x0D;
     pub const GET_CLAIMS: u8 = 0x0E;
     pub const CLAIMS_RESP: u8 = 0x0F;
     pub const ANNOUNCE_ENDPOINT: u8 = 0x10;
+    pub const ANNOUNCE_RECORDS: u8 = 0x11;
     pub const ERROR: u8 = 0xFF;
 }
 
@@ -63,9 +64,8 @@ pub const MAX_READ_RESP_ITEMS: usize = (MAX_PAYLOAD - 4) / 4; // 16,377
 pub const MAX_NUDGE_ITEMS: usize = (MAX_PAYLOAD - 4) / 37; // 1,770
 pub const MAX_CHUNK_WEIGHTS: usize = (MAX_PAYLOAD - 9) / 4; // 16,376
 pub const MAX_CHAIN_DEPTH: usize = (MAX_PAYLOAD - 4) / 68; // 963
-pub const MAX_TIP_HASHES: usize = (MAX_PAYLOAD - 4) / 32; // 2,047
+pub const MAX_HASH_BATCH: usize = (MAX_PAYLOAD - 4) / 32; // 2,047
 pub const MAX_CLAIM_BATCH: usize = (MAX_PAYLOAD - 4) / 256; // 255
-
 /// Maximum `addr_len` in an Endpoint Record (§5.1): bounds the record
 /// so one always fits in a single frame.
 pub const MAX_ADDR_LEN: usize = 255;
@@ -115,14 +115,14 @@ const _: () = {
     assert!(HEADER_SIZE + 4 + 37 * MAX_NUDGE_ITEMS + 16 <= MAX_NOISE_MESSAGE);
     assert!(HEADER_SIZE + 9 + 4 * MAX_CHUNK_WEIGHTS + 16 <= MAX_NOISE_MESSAGE);
     assert!(HEADER_SIZE + 4 + 68 * MAX_CHAIN_DEPTH + 16 <= MAX_NOISE_MESSAGE);
-    assert!(HEADER_SIZE + 4 + 32 * MAX_TIP_HASHES + 16 <= MAX_NOISE_MESSAGE);
+    assert!(HEADER_SIZE + 4 + 32 * MAX_HASH_BATCH + 16 <= MAX_NOISE_MESSAGE);
     assert!(HEADER_SIZE + 4 + 256 * MAX_CLAIM_BATCH + 16 <= MAX_NOISE_MESSAGE);
     assert!(HEADER_SIZE + MAX_ENDPOINT_RECORD + 16 <= MAX_NOISE_MESSAGE);
     assert!(MAX_NOISE_MESSAGE == 65_535);
     assert!(MAX_READ_ITEMS == 8_188);
     assert!(MAX_CHUNK_WEIGHTS == 16_376);
     assert!(MAX_NUDGE_ITEMS == 1_770);
-    assert!(MAX_TIP_HASHES == 2_047);
+    assert!(MAX_HASH_BATCH == 2_047);
     assert!(MAX_CLAIM_BATCH == 255);
     assert!(MAX_ENDPOINT_RECORD == 345);
 };

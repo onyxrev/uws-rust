@@ -48,8 +48,8 @@ fn derive_component(bytes: &[u8]) -> i64 {
 }
 
 // Fixed little-endian field offsets (RFC-0001 §4.1).
-const OFF_PARENT_A: usize = 0;
-const OFF_PARENT_B: usize = 32;
+// Offsets 8..OFF_BLOCK_X are reserved and MUST be zero on the wire.
+const OFF_SEQ: usize = 0;
 const OFF_BLOCK_X: usize = 64;
 const OFF_BLOCK_Y: usize = 72;
 const OFF_PUBLIC_KEY: usize = 80;
@@ -60,16 +60,20 @@ const OFF_NEXT: usize = 144;
 const OFF_MIRROR_ID: usize = 160;
 const OFF_SIGNATURE: usize = 192;
 
-/// An immutable, cryptographically signed claim binding a Block ID to an
-/// Ed25519 public key, plus optional topology metadata.
+/// A cryptographically signed claim binding a Block ID to an
+/// Ed25519 public key. Stored records are never mutated; an owner
+/// supersedes earlier records with a higher `seq` (§4.2).
 ///
 /// Fields marked "MUST be zero" in the RFC are represented as `Option`s:
 /// `None` always packs as zeros, and `unpack` rejects non-zero bytes when
-/// the corresponding flag is unset (canonical encoding, §4.2 rule 4).
+/// the corresponding flag is unset (canonical encoding, §4.2 rule 3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClaimRecord {
-    pub parent_a: [u8; 32],
-    pub parent_b: [u8; 32],
+    /// Monotonic per-owner sequence (§4.2): `0` mints the block, and
+    /// each owner re-issue increments it; the authoritative record for
+    /// a block is the highest `seq`. Wire bytes 8..64 are reserved and
+    /// always zero.
+    pub seq: u64,
     pub block: BlockId,
     pub public_key: [u8; 32],
     /// Proof-of-work nonce (§4.5): an arbitrary value ground so the
@@ -103,8 +107,8 @@ impl ClaimRecord {
     /// Serialize to the exact 256-byte little-endian layout of §4.1.
     pub fn pack(&self) -> [u8; RECORD_SIZE] {
         let mut b = [0u8; RECORD_SIZE];
-        b[OFF_PARENT_A..OFF_PARENT_A + 32].copy_from_slice(&self.parent_a);
-        b[OFF_PARENT_B..OFF_PARENT_B + 32].copy_from_slice(&self.parent_b);
+        b[OFF_SEQ..OFF_SEQ + 8].copy_from_slice(&self.seq.to_le_bytes());
+        // Bytes 8..64 are reserved and stay zero by construction.
         b[OFF_BLOCK_X..OFF_BLOCK_X + 8].copy_from_slice(&self.block.x.to_le_bytes());
         b[OFF_BLOCK_Y..OFF_BLOCK_Y + 8].copy_from_slice(&self.block.y.to_le_bytes());
         b[OFF_PUBLIC_KEY..OFF_PUBLIC_KEY + 32].copy_from_slice(&self.public_key);
@@ -126,7 +130,7 @@ impl ClaimRecord {
     }
 
     /// Parse a 256-byte record, enforcing the structural rules of §4.2:
-    /// reserved flag bits MUST be zero and unset optional fields MUST be
+    /// reserved regions MUST be zero and unset optional fields MUST be
     /// canonically zero.
     pub fn unpack(bytes: &[u8; RECORD_SIZE]) -> Result<Self, CoreError> {
         let flags =
@@ -134,13 +138,11 @@ impl ClaimRecord {
         if flags & !KNOWN_FLAGS != 0 {
             return Err(CoreError::InvalidFlags);
         }
+        // Canonical encoding (§4.2 rule 3): the reserved region MUST be
+        // zero, as must every flag-gated field left unset below.
+        ensure_zero(&bytes[8..OFF_BLOCK_X])?;
 
-        let parent_a: [u8; 32] = bytes[OFF_PARENT_A..OFF_PARENT_A + 32]
-            .try_into()
-            .expect("32 bytes");
-        let parent_b: [u8; 32] = bytes[OFF_PARENT_B..OFF_PARENT_B + 32]
-            .try_into()
-            .expect("32 bytes");
+        let seq = u64::from_le_bytes(bytes[OFF_SEQ..OFF_SEQ + 8].try_into().expect("8 bytes"));
         let block = BlockId {
             x: i64::from_le_bytes(
                 bytes[OFF_BLOCK_X..OFF_BLOCK_X + 8]
@@ -207,8 +209,7 @@ impl ClaimRecord {
             .expect("64 bytes");
 
         Ok(Self {
-            parent_a,
-            parent_b,
+            seq,
             block,
             public_key,
             pow_nonce,
@@ -330,8 +331,7 @@ mod tests {
     /// A record exercising every optional field.
     fn sample_record() -> ClaimRecord {
         let mut r = ClaimRecord {
-            parent_a: [1; 32],
-            parent_b: [2; 32],
+            seq: 12,
             block: BlockId { x: -3, y: 7 },
             public_key: key(9).verifying_key().to_bytes(),
             pow_nonce: 0x0123_4567_89AB_CDEF,
@@ -347,8 +347,7 @@ mod tests {
     /// A bare genesis record with no optional fields.
     fn minimal_record() -> ClaimRecord {
         let mut r = ClaimRecord {
-            parent_a: ZERO_HASH,
-            parent_b: ZERO_HASH,
+            seq: 0,
             block: BlockId { x: 0, y: 0 },
             public_key: key(1).verifying_key().to_bytes(),
             pow_nonce: 1,
@@ -389,8 +388,9 @@ mod tests {
         let bytes = r.pack();
         assert_eq!(bytes.len(), RECORD_SIZE);
 
-        expect(&bytes, 0, &[1u8; 32]); // parent_a
-        expect(&bytes, 32, &[2u8; 32]); // parent_b
+        expect(&bytes, 0, &r.seq.to_le_bytes()); // seq
+                                                 // The reserved region MUST be zero (§4.1).
+        assert!(bytes[8..64].iter().all(|&b| b == 0), "reserved region");
         expect(&bytes, 64, &(-3i64).to_le_bytes()); // block_x
         expect(&bytes, 72, &7i64.to_le_bytes()); // block_y
         expect(&bytes, 80, &r.public_key); // public_key
@@ -407,7 +407,8 @@ mod tests {
     #[test]
     fn pack_zeroes_absent_optional_fields() {
         let bytes = minimal_record().pack();
-        // previous, next, mirror_id all absent -> bytes 128..192 must be zero.
+        // Reserved region and the absent optional fields are zero.
+        assert!(bytes[8..64].iter().all(|&b| b == 0));
         assert!(bytes[128..192].iter().all(|&b| b == 0));
         expect(&bytes, 120, &0u64.to_le_bytes());
     }
@@ -448,17 +449,6 @@ mod tests {
     }
 
     #[test]
-    fn parent_b_alone_is_valid() {
-        let mut r = minimal_record();
-        r.parent_a = ZERO_HASH;
-        r.parent_b = [3; 32];
-        r.sign(&key(1));
-        let parsed = ClaimRecord::unpack(&r.pack()).expect("unpack");
-        assert_eq!(parsed.parent_a, ZERO_HASH);
-        assert_eq!(parsed.parent_b, [3; 32]);
-    }
-
-    #[test]
     fn unpack_rejects_noncanonical_previous() {
         let mut bytes = sample_record().pack();
         // Drop HAS_PREV but keep the non-zero previous bytes.
@@ -492,8 +482,7 @@ mod tests {
     #[test]
     fn sign_and_verify() {
         let mut r = ClaimRecord {
-            parent_a: ZERO_HASH,
-            parent_b: ZERO_HASH,
+            seq: 1,
             block: BlockId { x: 0, y: 0 },
             public_key: key(1).verifying_key().to_bytes(),
             pow_nonce: 1,
@@ -505,6 +494,14 @@ mod tests {
         assert!(!r.verify_signature()); // a zeroed signature cannot verify
         r.sign(&key(1));
         assert!(r.verify_signature());
+    }
+
+    #[test]
+    fn unpack_rejects_noncanonical_reserved() {
+        // §4.1: the 56 reserved bytes (offsets 8..64) MUST be zero.
+        let mut bytes = sample_record().pack();
+        bytes[40] ^= 0xEE;
+        assert_eq!(ClaimRecord::unpack(&bytes), Err(CoreError::NonCanonical));
     }
 
     #[test]

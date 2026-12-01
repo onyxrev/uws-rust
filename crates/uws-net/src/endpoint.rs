@@ -7,6 +7,13 @@ use std::sync::Arc;
 use uws_core::coords::BlockId;
 use uws_core::dag::Inventory;
 
+/// §5.2 rule 2: resolvers refuse endpoint records dated more than this
+/// many seconds ahead of their own clock, so a runaway or vandalized
+/// timestamp cannot permanently brick resolution under the
+/// strictly-higher rule — no legitimate later record could ever beat one
+/// stamped arbitrarily far ahead.
+pub const MAX_FUTURE_SKEW: i64 = 600;
+
 /// The mutable location of one block: signed, timestamped, gossiped (§5.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EndpointRecord {
@@ -124,9 +131,10 @@ pub struct EndpointCache {
 
 impl EndpointCache {
     /// Apply §5.2 resolution rules: verify the signature against the block
-    /// owner registered in the local inventory (rule 1), then replace the
-    /// cached record only if the timestamp is strictly higher (rule 2).
-    /// Returns whether the cache changed.
+    /// owner registered in the local inventory (rule 1), refuse records
+    /// dated unreasonably far ahead, then replace the cached record only
+    /// if the timestamp is strictly higher (rule 2). Returns whether the
+    /// cache changed.
     pub fn apply(
         &mut self,
         record: SignedEndpointRecord,
@@ -142,6 +150,11 @@ impl EndpointCache {
             return Err(NetError::UntrustedEndpoint(
                 "signature does not match the inventory owner".into(),
             ));
+        }
+        if record.timestamp() > crate::server::unix_now() + MAX_FUTURE_SKEW {
+            // Refuse outright — don't cache, don't treat as seen: the
+            // sender's next cycle (with a sane clock) retries.
+            return Ok(false);
         }
         if let Some(existing) = self.entries.get(&record.block()) {
             if record.timestamp() <= existing.timestamp() {
@@ -174,7 +187,7 @@ impl EndpointCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use uws_core::claim::{derive_block, ClaimRecord, ZERO_HASH};
+    use uws_core::claim::{derive_block, ClaimRecord};
     use uws_core::coords::BlockId;
 
     fn key(seed: u8) -> SigningKey {
@@ -192,8 +205,7 @@ mod tests {
         let signing_key = key(seed);
         let block = derive_block(&signing_key.verifying_key().to_bytes());
         let mut claim = ClaimRecord {
-            parent_a: ZERO_HASH,
-            parent_b: ZERO_HASH,
+            seq: 0,
             block,
             public_key: signing_key.verifying_key().to_bytes(),
             pow_nonce: 0,
@@ -298,6 +310,52 @@ mod tests {
         assert_eq!(bytes.len(), crate::frame::MAX_ENDPOINT_RECORD);
         let parsed = SignedEndpointRecord::decode(&bytes).unwrap();
         assert_eq!(parsed.addr(), long);
+    }
+
+    #[test]
+    fn future_dated_records_are_refused() {
+        // §5.2 rule 2: a record more than MAX_FUTURE_SKEW seconds ahead
+        // of the local clock is refused — not cached, not an error — so
+        // a runaway or vandalized timestamp cannot permanently brick
+        // resolution under the strictly-higher rule (no legitimate
+        // later record could ever beat one stamped arbitrarily ahead).
+        let inv = inventory_with_claim(21);
+        let block = inv.known_blocks()[0];
+        let mut cache = EndpointCache::default();
+        let now = crate::server::unix_now();
+
+        // Within the tolerance: cached normally.
+        let within = EndpointRecord {
+            block,
+            timestamp: now + 60,
+            addr: "10.0.0.6:9000".into(),
+        }
+        .sign(&key(21));
+        assert!(cache
+            .apply(within, &inv)
+            .expect("within the skew tolerance"));
+        assert_eq!(cache.get(block).unwrap().timestamp(), now + 60);
+
+        // Far ahead: silently refused; the cache keeps the old record.
+        let far = EndpointRecord {
+            block,
+            timestamp: now + 3600,
+            addr: "10.9.9.9:9000".into(),
+        }
+        .sign(&key(21));
+        assert!(!cache.apply(far, &inv).expect("refused silently"));
+        assert_eq!(cache.get(block).unwrap().timestamp(), now + 60);
+
+        // The refusal is not sticky: a sane record still applies.
+        let sane = EndpointRecord {
+            block,
+            timestamp: now + 400,
+            addr: "10.0.0.7:9000".into(),
+        }
+        .sign(&key(21));
+        assert!(cache
+            .apply(sane, &inv)
+            .expect("strictly higher and within skew"));
     }
 
     #[test]

@@ -60,8 +60,8 @@ OP_READ_RECT_CHUNK = 0x08
 OP_CHAIN_RESP = 0x09
 OP_RESOLVE_RESP = 0x0A
 OP_DESCRIBE_RESP = 0x0B
-OP_GET_TIPS = 0x0C
-OP_TIPS_RESP = 0x0D
+OP_GET_HASHES = 0x0C
+OP_HASHES = 0x0D
 OP_GET_CLAIMS = 0x0E
 OP_CLAIMS_RESP = 0x0F
 OP_ERROR = 0xFF
@@ -106,7 +106,7 @@ class Frame:
         return struct.pack("<qq", bx, by)
 
     @staticmethod
-    def get_tips(cursor):
+    def get_hashes(cursor):
         return bytes(cursor)  # 32-byte pagination cursor (§6.6)
 
     @staticmethod
@@ -356,7 +356,7 @@ def test_dag_sync_between_nodes(node_a):
             addr = record[26 : 26 + addr_len].decode()
             assert (bx, by) == node_a.block
             assert addr == node_a.addr, f"endpoint {addr} != {node_a.addr}"
-            print("  DAG sync: B resolved A's block via gossiped claim + record ✓")
+            print("  Record sync: B resolved A's block via gossiped claim + record ✓")
         finally:
             proxy.quit()
     finally:
@@ -422,9 +422,9 @@ def test_claim_pow():
             assert doc["min_claim_pow"] == 8, doc
 
             # Pull the node's own claim over the wire (§6.6)...
-            proxy.send(OP_GET_TIPS, Frame.get_tips(bytes(32)))
+            proxy.send(OP_GET_HASHES, Frame.get_hashes(bytes(32)))
             op, payload = proxy.expect()
-            assert op == OP_TIPS_RESP, f"expected TIPS_RESP, got {op:#04x}"
+            assert op == OP_HASHES, f"expected HASHES, got {op:#04x}"
             (count,) = struct.unpack_from("<I", payload)
             assert count == 1, count
             tip = payload[4:36]

@@ -18,9 +18,10 @@ weights addressed over a 2D `int64 × int64` coordinate space.
 * **Self-certifying Block IDs.** A block is never chosen: its ID is derived
   from the node's Ed25519 public key (`BLAKE3(pk)`), so claims are
   cryptographically unstealable and there is no namespace to squat (§3.3).
-* **An append-only 2-parent claim DAG replaces consensus.** Nodes
-  synchronize it peer-to-peer; ownership is a pure function of the stored
-  record set, independent of arrival order (§4.2).
+* **An append-only claim set replaces consensus.** Records are validated
+  in isolation — no structural linkage between them — and an owner's
+  highest `seq` is authoritative, so metadata updates are legitimate
+  re-issues rather than grinding (§4.2). Synchronized peer-to-peer.
 * **Sovereign claim proof of work.** Every claim carries a nonce ground
   against its own hash, and every node enforces its own minimum difficulty
   as local policy — no global difficulty to adjust, game, or attack (§4.5).
@@ -39,7 +40,7 @@ weights addressed over a 2D `int64 × int64` coordinate space.
 | --- | --- |
 | [`crates/uws-core`](crates/uws-core) | Pure types: coordinate math, the fixed 256-byte Claim Record, the claim DAG with order-independent collision resolution, EMA math, and the PoW primitives (`mine_pow`, `pow_difficulty`) |
 | [`crates/uws-storage`](crates/uws-storage) | The 1 TiB sparse block file in 32×32 micro-tiles, 68-byte WAL entries, 60-second rollups, crash recovery, sovereign resets, and the rolling block hash |
-| [`crates/uws-net`](crates/uws-net) | Identification banner, Noise_XX transport, 5-byte framing and every opcode, signed Endpoint Records, DAG sync, and endpoint gossip. Also ships the Rust `Client` used by the integration tests |
+| [`crates/uws-net`](crates/uws-net) | Identification banner, Noise_XX transport, 5-byte framing and every opcode, signed Endpoint Records, record-set sync, and endpoint gossip. Also ships the Rust `Client` used by the integration tests |
 | [`crates/uws-node`](crates/uws-node) | The `uws-node` CLI binary and the `noise-proxy` test helper |
 
 Engineering guardrails, enforced across the workspace: `unsafe` appears only
@@ -92,7 +93,7 @@ block, and the minted claim — nothing is re-minted.
 | File | Purpose |
 | --- | --- |
 | `identity.key` | The 32-byte Ed25519 seed — the node's identity and the root of its Block ID. Created owner-only (0600) and fsynced with its directory; a pre-existing loose file is tightened on load |
-| `claims.bin` | Append-only local copy of the claim DAG, one raw 256-byte record each |
+| `claims.bin` | Append-only local copy of the record set, one raw 256-byte record each |
 | `block.bin` | The 1 TiB sparse block, laid out in 4 KiB `32 × 32` micro-tiles; untouched weights consume no disk |
 | `wal-<generation>.bin` | Write-ahead log, one file per 60-second rollup generation; the previous generation is deleted once its snapshot is durable |
 | `ema-snapshot.bin` | Sparse EMA index (numerator/denominator per nudged weight) plus the block hash as of the covered generation |
@@ -146,9 +147,10 @@ UWS/1.0 Noise_XX_25519_ChaChaPoly_BLAKE2s https://github.com/onyxrev/uws/blob/ma
 | `0x05` | `GET_CHAIN` | C → S | Up to 963 recent WAL entries for a weight → `CHAIN_RESP (0x09)` |
 | `0x06` | `RESOLVE_BLOCK` | C → S | Cached Endpoint Record for a block → `RESOLVE_RESP (0x0A)` |
 | `0x07` | `READ_RECT` | C → S | Streamed 2D slice → one or more `READ_RECT_CHUNK (0x08)` frames, ≤16,376 weights each |
-| `0x0C` | `GET_TIPS` / `TIPS_RESP` | P ↔ P | Paginated DAG tip hashes, ≤2,047 per frame |
+| `0x0C` | `GET_HASHES` / `HASHES` | P ↔ P | Paginated record-set hash listing, ≤2,047 per frame |
 | `0x0E` | `GET_CLAIMS` / `CLAIMS_RESP` | P ↔ P | Fetch Claim Records by hash, ≤255 per frame |
 | `0x10` | `ANNOUNCE_ENDPOINT` | P ↔ P | Unsolicited push of a new or updated Endpoint Record |
+| `0x11` | `ANNOUNCE_RECORDS` | P ↔ P | Unsolicited push of newly minted record hashes (§6.6) |
 | `0xFF` | `ERROR` | S → C | `MALFORMED` / `RATE_LIMITED` / `INTERNAL` |
 
 Structural violations answer `ERROR MALFORMED` and keep the session open;

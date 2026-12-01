@@ -377,22 +377,24 @@ async fn dispatch(
                 .await
                 .map_err(|_| Fail::Close)
         }
-        opcode::GET_TIPS => {
-            // Paginated DAG tips (§6.6): the tip hashes strictly greater
-            // than the cursor, ascending, up to the frame cap. The
-            // puller walks pages until a short one ends the iteration.
-            let cursor = proto::decode_get_tips(&payload)
+        opcode::GET_HASHES => {
+            // Paginated record-hash listing (§6.6): the set's hashes
+            // strictly greater than the cursor, ascending, up to the
+            // frame cap. The puller walks pages until a short one ends
+            // the iteration. In the flat record set (§4) every stored
+            // record appears exactly once.
+            let cursor = proto::decode_get_hashes(&payload)
                 .map_err(|e| Fail::Error(frame::error_code::MALFORMED, e.to_string()))?;
-            let tips = shared.inventory.lock().await.tips();
-            let page: Vec<[u8; 32]> = tips
+            let hashes = shared.inventory.lock().await.record_hashes();
+            let page: Vec<[u8; 32]> = hashes
                 .into_iter()
-                .filter(|tip| *tip > cursor)
-                .take(frame::MAX_TIP_HASHES)
+                .filter(|hash| *hash > cursor)
+                .take(frame::MAX_HASH_BATCH)
                 .collect();
-            let resp = proto::encode_tips_resp(&page)
+            let resp = proto::encode_hashes_resp(&page)
                 .map_err(|e| Fail::Error(frame::error_code::INTERNAL, e.to_string()))?;
             session
-                .send_frame(stream, opcode::TIPS_RESP, &resp)
+                .send_frame(stream, opcode::HASHES, &resp)
                 .await
                 .map_err(|_| Fail::Close)
         }
@@ -416,11 +418,11 @@ async fn dispatch(
                 .await
                 .map_err(|_| Fail::Close)
         }
-        opcode::TIPS_RESP => {
-            // Unsolicited tip gossip (§6.6): accept without error and
-            // without a reply. Unknown tips are pulled by this node's own
-            // gossip cycle, over its own session.
-            proto::decode_tips_resp(&payload)
+        opcode::ANNOUNCE_RECORDS => {
+            // Unsolicited record-hash push (§6.6): accept without error
+            // and without a reply. Unknown hashes are pulled by this
+            // node's own gossip cycle, over its own session.
+            proto::decode_hashes_resp(&payload)
                 .map_err(|e| Fail::Error(frame::error_code::MALFORMED, e.to_string()))?;
             Ok(())
         }
