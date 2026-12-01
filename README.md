@@ -80,6 +80,7 @@ block, and the minted claim — nothing is re-minted.
 | --- | --- | --- |
 | `--data-dir <path>` | required | Node data directory, created if missing |
 | `--listen <addr>` | `127.0.0.1:9000` | Bind address; port 0 picks a free port |
+| `--announce-addr <host:port>` | bound address | Route published in the node's Endpoint Record (§5.1). Unset, a wildcard bind announces `0.0.0.0:port` — useless as a route — so set this (a hostname is fine) when binding any-interface addresses |
 | `--max-den <uint>` | `32` | Uniform EMA halving threshold (§7.1). `0` opens the node read-only; valid range `1..=2^31` |
 | `--min-claim-pow <bits>` | `0` | Minimum claim difficulty (§4.5): fresh claims are minted at this difficulty, and lower-difficulty records are rejected from gossip/sync. `0..=64` |
 | `--mirror-id <hex>` | none | 32-byte mirror-group hint, recorded into the claim at first mint; later changes have no effect |

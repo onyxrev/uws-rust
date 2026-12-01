@@ -31,6 +31,12 @@ pub struct ServerOptions {
     /// same-second restart cannot leave resolvers pinned to the stale
     /// route by the strictly-higher rule (§5.2 rule 2).
     pub endpoint_timestamp: i64,
+    /// Route published in the node's Endpoint Record (§5.1). `None`
+    /// announces the bound socket address — for a wildcard bind that
+    /// is `0.0.0.0:port`, useless as a route, so operators SHOULD set
+    /// an explicit `host:port` (a hostname is fine) when binding
+    /// any-interface addresses.
+    pub announce_address: Option<String>,
     /// Durable mode (§7.2): fsync the WAL before acknowledging each
     /// `NUDGE_BATCH`. Default `true` — see `ServerOptions::defaults`.
     pub sync_wal: bool,
@@ -57,6 +63,7 @@ impl ServerOptions {
             signing_key: SigningKey::from_bytes(&[0; 32]),
             listen: "127.0.0.1:9000".parse().expect("valid default"),
             endpoint_timestamp: unix_now(),
+            announce_address: None,
             sync_wal: true,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             frame_budget: DEFAULT_FRAME_BUDGET,
@@ -102,7 +109,10 @@ pub async fn start_server(
     let record = crate::endpoint::EndpointRecord {
         block: options.block,
         timestamp: options.endpoint_timestamp,
-        addr: addr.to_string(),
+        addr: options
+            .announce_address
+            .clone()
+            .unwrap_or_else(|| addr.to_string()),
     }
     .sign(&options.signing_key);
     endpoints.lock().await.insert_own(record);

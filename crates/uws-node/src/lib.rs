@@ -41,6 +41,13 @@ pub const USAGE: &str = "uws-node: serve one UWS block
 
 --data-dir <path>   node data directory, created if missing [required]
 --listen <addr>     bind address [default: 127.0.0.1:9000]
+--announce-addr <host:port>
+                    route published in the node's Endpoint Record (§5.1).
+                    Unset, the record announces the bound socket
+                    address — a wildcard bind announces 0.0.0.0:port,
+                    useless as a route, so set this when binding an
+                    any-interface address (a hostname is fine; at
+                    most 255 bytes)
 --mirror-id <hex>   32-byte mirror group identifier [optional; recorded
                     into the claim when it is first minted — changing it
                     later on an existing data directory has no effect]
@@ -78,6 +85,9 @@ impl Durability {
 pub struct Args {
     pub data_dir: PathBuf,
     pub listen: SocketAddr,
+    /// Route published in the node's Endpoint Record (§5.1). `None`
+    /// announces the bound socket address.
+    pub announce_addr: Option<String>,
     pub mirror_id: Option<[u8; 32]>,
     pub max_den: u64,
     /// Minimum claim difficulty (§4.5): fresh claims are minted at this
@@ -102,6 +112,7 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
     let mut listen: SocketAddr = DEFAULT_LISTEN
         .parse()
         .expect("default listen address is valid");
+    let mut announce_addr: Option<String> = None;
     let mut mirror_id = None;
     let mut max_den = DEFAULT_MAX_DEN;
     let mut min_claim_pow = 0u32;
@@ -116,6 +127,25 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
                 listen = next_value(&mut args, arg)?
                     .parse()
                     .map_err(|_| format!("{arg}: not a socket address"))?
+            }
+            "--announce-addr" => {
+                let value = next_value(&mut args, arg)?;
+                if value.is_empty() {
+                    return Err(format!("{arg}: must be a non-empty host:port route"));
+                }
+                if value.len() > uws_net::frame::MAX_ADDR_LEN {
+                    return Err(format!(
+                        "{arg}: {} bytes exceeds the {}-byte addr cap (§5.1)",
+                        value.len(),
+                        uws_net::frame::MAX_ADDR_LEN
+                    ));
+                }
+                if !value.contains(':') {
+                    return Err(format!(
+                        "{arg}: must be a host:port route (e.g. node.example.net:9000)"
+                    ));
+                }
+                announce_addr = Some(value);
             }
             "--mirror-id" => {
                 let hex = next_value(&mut args, arg)?;
@@ -167,6 +197,7 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
     Ok(Args {
         data_dir: data_dir.ok_or("--data-dir is required")?,
         listen,
+        announce_addr,
         mirror_id,
         max_den,
         min_claim_pow,
@@ -470,6 +501,7 @@ pub async fn start(args: &Args) -> Result<RunningNode, String> {
             block,
             signing_key: signing_key.clone(),
             listen: args.listen,
+            announce_address: args.announce_addr.clone(),
             endpoint_timestamp,
             sync_wal: args.durability.is_durable(),
             ..ServerOptions::defaults()
@@ -557,6 +589,7 @@ mod tests {
         let args = parse_args(&argv(&[])).unwrap();
         assert_eq!(args.data_dir, PathBuf::from("/tmp/uws-node-test-data"));
         assert_eq!(args.listen, DEFAULT_LISTEN.parse::<SocketAddr>().unwrap());
+        assert_eq!(args.announce_addr, None);
         assert_eq!(args.mirror_id, None);
         assert_eq!(args.max_den, DEFAULT_MAX_DEN);
         assert_eq!(args.min_claim_pow, 0);
@@ -590,6 +623,8 @@ mod tests {
         let args = parse_args(&argv(&[
             "--listen",
             "127.0.0.1:9",
+            "--announce-addr",
+            "uws-bootstrap.danielconnor.com:9000",
             "--mirror-id",
             "abababababababababababababababababababababababababababababababab",
             "--max-den",
@@ -603,6 +638,10 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(args.listen, "127.0.0.1:9".parse().unwrap());
+        assert_eq!(
+            args.announce_addr,
+            Some("uws-bootstrap.danielconnor.com:9000".to_string())
+        );
         assert_eq!(args.mirror_id, Some([0xAB; 32]));
         assert_eq!(args.max_den, 0);
         assert_eq!(args.min_claim_pow, 24);
@@ -636,6 +675,31 @@ mod tests {
         assert!(parse_args(&argv(&["--min-claim-pow", "-1"])).is_err());
         assert!(parse_args(&argv(&["--min-claim-pow", "zz"])).is_err());
         assert!(parse_args(&argv(&["--min-claim-pow"])).is_err());
+    }
+
+    #[test]
+    fn announce_addr_is_validated() {
+        // §5.1: the published route must be a non-empty host:port string
+        // of at most MAX_ADDR_LEN bytes.
+        assert_eq!(
+            parse_args(&argv(&["--announce-addr", "node.example.net:9000"]))
+                .unwrap()
+                .announce_addr,
+            Some("node.example.net:9000".to_string())
+        );
+        // Exactly 255 bytes is the inclusive cap.
+        let at_cap = "a".repeat(250) + ":9000";
+        assert_eq!(at_cap.len(), 255);
+        assert!(parse_args(&argv(&["--announce-addr", &at_cap])).is_ok());
+        let over_cap = "a".repeat(251) + ":9000";
+        assert_eq!(over_cap.len(), 256);
+        let err = parse_args(&argv(&["--announce-addr", &over_cap])).unwrap_err();
+        assert!(err.contains("255-byte addr cap"), "{err}");
+        // No port, empty.
+        let err = parse_args(&argv(&["--announce-addr", "node.example.net"])).unwrap_err();
+        assert!(err.contains("host:port"), "{err}");
+        assert!(parse_args(&argv(&["--announce-addr", ""])).is_err());
+        assert!(parse_args(&argv(&["--announce-addr"])).is_err());
     }
 
     #[test]
@@ -713,6 +777,7 @@ mod tests {
             mirror_id: None,
             max_den: DEFAULT_MAX_DEN,
             durability: Durability::Durable,
+            announce_addr: None,
             min_claim_pow: 0,
             peers: vec![],
         };
@@ -783,6 +848,7 @@ mod sync_tests {
             mirror_id: None,
             max_den: DEFAULT_MAX_DEN,
             durability: Durability::Durable,
+            announce_addr: None,
             min_claim_pow: 0,
             peers: vec![],
         };
@@ -830,6 +896,7 @@ mod sync_tests {
             mirror_id: None,
             max_den: DEFAULT_MAX_DEN,
             durability: Durability::Durable,
+            announce_addr: None,
             min_claim_pow: 0,
             peers: vec![],
         };
@@ -864,6 +931,7 @@ mod sync_tests {
             mirror_id: None,
             max_den: DEFAULT_MAX_DEN,
             durability: Durability::Durable,
+            announce_addr: None,
             min_claim_pow: 0,
             peers: vec![],
         })
@@ -879,6 +947,7 @@ mod sync_tests {
             mirror_id: None,
             max_den: DEFAULT_MAX_DEN,
             durability: Durability::Durable,
+            announce_addr: None,
             min_claim_pow: 0,
             peers: vec![node_a.handle.addr],
         })
@@ -926,6 +995,7 @@ mod sync_tests {
             mirror_id: None,
             max_den: DEFAULT_MAX_DEN,
             durability: Durability::Durable,
+            announce_addr: None,
             min_claim_pow: 4,
             peers: vec![],
         };
@@ -978,6 +1048,7 @@ mod sync_tests {
             mirror_id: None,
             max_den: DEFAULT_MAX_DEN,
             durability: Durability::Durable,
+            announce_addr: None,
             min_claim_pow: 0,
             peers: vec![],
         };

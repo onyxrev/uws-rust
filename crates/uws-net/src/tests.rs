@@ -134,6 +134,62 @@ async fn connect(node: &Node) -> Client {
 }
 
 #[tokio::test]
+async fn announced_endpoint_record_uses_the_override() {
+    // §5.1: the published route is operator policy. With no override the
+    // record announces the bound socket address; an explicit host:port
+    // (a hostname is fine) replaces it and is served verbatim over
+    // RESOLVE_BLOCK, signature intact.
+    let dir = TestDir::new("announce-override");
+    let store = Arc::new(BlockStore::open_with_max_den(dir.path(), 32).expect("open store"));
+    let signing_key = key(70);
+    let block = uws_core::claim::derive_block(&signing_key.verifying_key().to_bytes());
+    let mut inventory = Inventory::new();
+    let mut claim = ClaimRecord {
+        parent_a: ZERO_HASH,
+        parent_b: ZERO_HASH,
+        block,
+        public_key: signing_key.verifying_key().to_bytes(),
+        pow_nonce: 0,
+        previous: None,
+        next: None,
+        mirror_id: None,
+        signature: [0; 64],
+    };
+    claim.sign(&signing_key);
+    inventory.insert(claim).expect("valid claim");
+    let handle = start_server(
+        store,
+        Arc::new(Mutex::new(inventory)),
+        Arc::new(Mutex::new(EndpointCache::default())),
+        ServerOptions {
+            block,
+            signing_key: signing_key.clone(),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            announce_address: Some("uws.example.net:9400".into()),
+            ..ServerOptions::defaults()
+        },
+    )
+    .await
+    .expect("start server");
+
+    let mut client = timeout(
+        TEST_TIMEOUT,
+        Client::connect(handle.addr, &signing_key.verifying_key(), &key(200)),
+    )
+    .await
+    .expect("timeout")
+    .expect("connect");
+    let record = timeout(TEST_TIMEOUT, client.resolve_block(block))
+        .await
+        .expect("timeout")
+        .expect("resolve")
+        .expect("own record cached");
+    assert_eq!(record.addr(), "uws.example.net:9400");
+    assert!(record.verify(&signing_key.verifying_key()));
+    handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn banner_bytes_are_exact() {
     let node = spawn_node("banner", 1, 32).await;
     let mut raw = TcpStream::connect(node.handle.addr).await.unwrap();
