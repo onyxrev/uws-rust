@@ -436,23 +436,23 @@ pub async fn start(args: &Args) -> Result<RunningNode, String> {
     let (mut claims_file, loaded_claims) = ClaimsFile::open(&args.data_dir)?;
     let public_key = signing_key.verifying_key().to_bytes();
 
-    // §4.5 permanence: a Block ID is bound to one key forever and
-    // claims are permanent, so a persisted claim below our own
-    // threshold can never be re-ground. Refuse to run rather than
-    // silently serving a claim that no threshold-enforcing peer —
-    // including this node — will accept.
+    // §4.2/§4.5: the guard judges the record that supersession makes
+    // authoritative — the highest-`seq` claim of this key. The node
+    // deliberately refuses to start rather than silently re-issuing
+    // under a stricter policy; repair is an explicit operator decision
+    // (lower the threshold back, or start fresh with a new identity).
     if let Some(own) = loaded_claims
         .iter()
-        .find(|record| record.public_key == public_key)
+        .filter(|record| record.public_key == public_key)
+        .max_by_key(|record| record.seq)
     {
         let have = own.pow_difficulty();
         if have < args.min_claim_pow {
             return Err(format!(
                 "persisted claim has a proof of work of {have} bits but --min-claim-pow is {}; \
-                 a Block ID is bound to one key forever and claims are permanent \
-                 (RFC-0001 §4.5), so this claim cannot be re-ground: lower --min-claim-pow \
-                 to at most {have}, or start a fresh data directory (a new identity \
-                 claims a different block)",
+                 this node will not silently re-issue under a stricter policy (RFC-0001 §4.5): \
+                 lower --min-claim-pow to at most {have}, or start a fresh data directory \
+                 (a new identity claims a different block)",
                 args.min_claim_pow
             ));
         }
@@ -1118,10 +1118,10 @@ mod sync_tests {
 
     #[tokio::test]
     async fn raising_min_claim_pow_above_the_persisted_claim_refuses_to_start() {
-        // §4.5: a Block ID is bound to one key forever and claims are
-        // permanent, so a claim minted at a lower difficulty cannot be
-        // re-ground — the node refuses to start rather than silently
-        // holding a claim its own policy rejects.
+        // §4.5: the guard judges the highest-`seq` claim of this key;
+        // the node refuses to start rather than silently re-issuing
+        // under the stricter policy. Repair is an explicit operator
+        // decision (§4.2 supersession, §4.5 per-record difficulty).
         let dir = TestDir::new("pow-refuse");
         let base = Args {
             data_dir: dir.0.clone(),
@@ -1145,7 +1145,7 @@ mod sync_tests {
             ..base.clone()
         };
         let err = start(&raised).await.err().expect("must refuse to start");
-        assert!(err.contains("cannot be re-ground"), "{err}");
+        assert!(err.contains("will not silently re-issue"), "{err}");
         assert!(err.contains("--min-claim-pow"), "{err}");
 
         // Lowering the threshold back is always fine.

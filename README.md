@@ -21,7 +21,8 @@ weights addressed over a 2D `int64 × int64` coordinate space.
 * **An append-only claim set replaces consensus.** Records are validated
   in isolation — no structural linkage between them — and an owner's
   highest `seq` is authoritative, so metadata updates are legitimate
-  re-issues rather than grinding (§4.2). Synchronized peer-to-peer.
+  `seq + 1` re-issues instead of hash-grinding contests (§4.2).
+  Synchronized peer-to-peer.
 * **Sovereign claim proof of work.** Every claim carries a nonce ground
   against its own hash, and every node enforces its own minimum difficulty
   as local policy — no global difficulty to adjust, game, or attack (§4.5).
@@ -38,7 +39,7 @@ weights addressed over a 2D `int64 × int64` coordinate space.
 
 | Crate | Contents |
 | --- | --- |
-| [`crates/uws-core`](crates/uws-core) | Pure types: coordinate math, the fixed 256-byte Claim Record, the claim DAG with order-independent collision resolution, EMA math, and the PoW primitives (`mine_pow`, `pow_difficulty`) |
+| [`crates/uws-core`](crates/uws-core) | Pure types: coordinate math, the fixed 256-byte Claim Record, the claim record set with sequence supersession (§4.2), EMA math, and the PoW primitives (`mine_pow`, `pow_difficulty`) |
 | [`crates/uws-storage`](crates/uws-storage) | The 1 TiB sparse block file in 32×32 micro-tiles, 68-byte WAL entries, 60-second rollups, crash recovery, sovereign resets, and the rolling block hash |
 | [`crates/uws-net`](crates/uws-net) | Identification banner, Noise_XX transport, 5-byte framing and every opcode, signed Endpoint Records, record-set sync, and endpoint gossip. Also ships the Rust `Client` used by the integration tests |
 | [`crates/uws-node`](crates/uws-node) | The `uws-node` CLI binary and the `noise-proxy` test helper |
@@ -84,9 +85,9 @@ block, and the minted claim — nothing is re-minted.
 | `--announce-addr <host:port>` | bound address | Route published in the node's Endpoint Record (§5.1). Unset, a wildcard bind announces `0.0.0.0:port` — useless as a route — so set this (a hostname is fine) when binding any-interface addresses |
 | `--max-den <uint>` | `32` | Uniform EMA halving threshold (§7.1). `0` opens the node read-only; valid range `1..=2^31` |
 | `--min-claim-pow <bits>` | `0` | Minimum claim difficulty (§4.5): fresh claims are minted at this difficulty, and lower-difficulty records are rejected from gossip/sync. `0..=64` |
-| `--mirror-id <hex>` | none | 32-byte mirror-group hint, recorded into the claim at first mint; later changes have no effect |
+| `--mirror-id <hex>` | none | 32-byte mirror-group hint, recorded into the claim at first mint; changing it re-issues the claim at `seq + 1` (§4.2 supersession) |
 | `--durability durable\|relaxed` | `durable` | `durable` fsyncs the WAL before acknowledging each nudge batch; `relaxed` defers syncs to rollups and receipts may be lost on power failure (§7.2) |
-| `--peer <addr>` | none | Peer for DAG sync and endpoint gossip; repeatable. The first cycle runs at startup, then every 60 seconds |
+| `--peer <addr>` | none | Peer for record-set sync and endpoint gossip; repeatable. The first cycle runs at startup, then every 60 seconds |
 
 ### The data directory
 
@@ -122,11 +123,15 @@ Two operational cautions, both consequences of the protocol's permanence:
 
 * **Back up `identity.key`.** A block is bound to one key forever; losing
   the key orphans the block permanently.
-* **Mint at the highest difficulty you will ever need.** A claim below a
-  peer's threshold can never be repaired (a second record by the same key
-  is either DAG-dominated or resolves by hash), so the node refuses to
-  start if `--min-claim-pow` is raised above the persisted claim rather
-  than silently holding a claim its own policy rejects.
+* **Mint at the highest difficulty you will ever need.** Difficulty is
+  per-record (§4.5): a low-difficulty claim is repairable — under the seq
+  model (§4.2) a re-issue ground to the stricter policy supersedes it
+  everywhere (strict peers simply never held the old record) — but every
+  record pays its own grind. The reference node is deliberately
+  conservative here: when `--min-claim-pow` is raised above the persisted
+  claim's difficulty, it refuses to start rather than silently
+  re-issuing; lower the threshold back, or start a fresh data directory
+  (a new identity claims a different block).
 
 ## Wire protocol quick reference
 
