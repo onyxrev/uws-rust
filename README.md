@@ -85,6 +85,7 @@ block, and the minted claim — nothing is re-minted.
 | `--announce-addr <host:port>` | bound address | Route published in the node's Endpoint Record (§5.1). Unset, a wildcard bind announces `0.0.0.0:port` — useless as a route — so set this (a hostname is fine) when binding any-interface addresses |
 | `--max-den <uint>` | `32` | Uniform EMA halving threshold (§7.1). `0` opens the node read-only; valid range `1..=2^31` |
 | `--min-claim-pow <bits>` | `0` | Minimum claim difficulty (§4.5): fresh claims are minted at this difficulty, and lower-difficulty records are rejected from gossip/sync. `0..=64` |
+| `--log-level <level>` | `error` | Runtime log verbosity: `info` emits one line per connection and per received/sent opcode frame (§6.7); `error` reports failures only |
 | `--mirror-id <hex>` | none | 32-byte mirror-group hint, recorded into the claim at first mint; changing it re-issues the claim at `seq + 1` (§4.2 supersession) |
 | `--durability durable\|relaxed` | `durable` | `durable` fsyncs the WAL before acknowledging each nudge batch; `relaxed` defers syncs to rollups and receipts may be lost on power failure (§7.2) |
 | `--peer <addr>` | none | Peer for record-set sync and endpoint gossip; repeatable. The first cycle runs at startup, then every 60 seconds |

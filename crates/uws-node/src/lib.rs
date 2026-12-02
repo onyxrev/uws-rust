@@ -16,6 +16,7 @@ use uws_core::coords::BlockId;
 use uws_core::dag::Inventory;
 use uws_core::ema::MAX_DEN_LIMIT;
 use uws_net::endpoint::EndpointCache;
+use uws_net::logging::LogLevel;
 use uws_net::server::{start_server, ServerHandle, ServerOptions};
 use uws_storage::{BlockStore, RollupTask, DEFAULT_ROLLUP_INTERVAL};
 
@@ -49,10 +50,13 @@ pub const USAGE: &str = "uws-node: serve one UWS block
                     any-interface address (a hostname is fine; at
                     most 255 bytes)
 --mirror-id <hex>   32-byte mirror group identifier [optional; recorded
-                    into the claim when it is first minted — changing it
-                    later on an existing data directory has no effect]
+                    into the claim at first mint; changing it re-issues
+                    the claim at seq + 1 (§4.2 supersession)]
 --max-den <uint>    uniform EMA halving threshold; 0 = read-only;
                     1..=2147483648 [default: 32]
+--log-level <level> runtime log verbosity: INFO logs connections and
+                    every received/sent opcode frame; ERROR logs
+                    failures only [default: error]
 --min-claim-pow <bits>
                     minimum claim difficulty in leading zero bits of the
                     claim's PoW hash (§4.5): fresh claims are minted
@@ -93,6 +97,9 @@ pub struct Args {
     /// Minimum claim difficulty (§4.5): fresh claims are minted at this
     /// difficulty and lower-difficulty records are rejected on ingest.
     pub min_claim_pow: u32,
+    /// Runtime log level: `error` (default) or `info` (connections and
+    /// opcode frames per session).
+    pub log_level: LogLevel,
     pub durability: Durability,
     pub peers: Vec<SocketAddr>,
 }
@@ -116,6 +123,7 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
     let mut mirror_id = None;
     let mut max_den = DEFAULT_MAX_DEN;
     let mut min_claim_pow = 0u32;
+    let mut log_level = LogLevel::default();
     let mut durability = Durability::Durable;
     let mut peers = Vec::new();
 
@@ -185,6 +193,11 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
                     }
                 };
             }
+            "--log-level" => {
+                let value = next_value(&mut args, arg)?;
+                log_level = LogLevel::parse(&value)
+                    .ok_or_else(|| format!("{arg}: unknown level {value:?} (error|info)"))?;
+            }
             "--peer" => peers.push(
                 next_value(&mut args, arg)?
                     .parse()
@@ -201,6 +214,7 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
         mirror_id,
         max_den,
         min_claim_pow,
+        log_level,
         durability,
         peers,
     })
@@ -529,6 +543,7 @@ pub async fn start(args: &Args) -> Result<RunningNode, String> {
             signing_key: signing_key.clone(),
             listen: args.listen,
             announce_address: args.announce_addr.clone(),
+            log_level: args.log_level,
             endpoint_timestamp,
             sync_wal: args.durability.is_durable(),
             ..ServerOptions::defaults()
@@ -620,6 +635,7 @@ mod tests {
         assert_eq!(args.mirror_id, None);
         assert_eq!(args.max_den, DEFAULT_MAX_DEN);
         assert_eq!(args.min_claim_pow, 0);
+        assert_eq!(args.log_level, LogLevel::default());
         assert!(args.peers.is_empty());
     }
 
@@ -652,6 +668,8 @@ mod tests {
             "127.0.0.1:9",
             "--announce-addr",
             "uws-bootstrap.danielconnor.com:9000",
+            "--log-level",
+            "info",
             "--mirror-id",
             "abababababababababababababababababababababababababababababababab",
             "--max-den",
@@ -669,6 +687,7 @@ mod tests {
             args.announce_addr,
             Some("uws-bootstrap.danielconnor.com:9000".to_string())
         );
+        assert_eq!(args.log_level, LogLevel::Info);
         assert_eq!(args.mirror_id, Some([0xAB; 32]));
         assert_eq!(args.max_den, 0);
         assert_eq!(args.min_claim_pow, 24);
@@ -679,6 +698,27 @@ mod tests {
                 "127.0.0.1:9002".parse().unwrap(),
             ]
         );
+    }
+
+    #[test]
+    fn log_level_is_bounded() {
+        // §6.7-adjacent: the runtime log level is error (default, quiet)
+        // or info (connections + opcode frames).
+        assert_eq!(
+            parse_args(&argv(&["--log-level", "info"]))
+                .unwrap()
+                .log_level,
+            LogLevel::Info
+        );
+        assert_eq!(
+            parse_args(&argv(&["--log-level", "error"]))
+                .unwrap()
+                .log_level,
+            LogLevel::Error
+        );
+        let err = parse_args(&argv(&["--log-level", "debug"])).unwrap_err();
+        assert!(err.contains("unknown level"), "{err}");
+        assert!(parse_args(&argv(&["--log-level"])).is_err());
     }
 
     #[test]
@@ -806,6 +846,7 @@ mod tests {
             durability: Durability::Durable,
             announce_addr: None,
             min_claim_pow: 0,
+            log_level: LogLevel::default(),
             peers: vec![],
         };
         let node = start(&args).await.expect("node starts");
@@ -877,6 +918,7 @@ mod sync_tests {
             durability: Durability::Durable,
             announce_addr: None,
             min_claim_pow: 0,
+            log_level: LogLevel::default(),
             peers: vec![],
         };
         let node = start(&args).await.expect("first start");
@@ -925,6 +967,7 @@ mod sync_tests {
             durability: Durability::Durable,
             announce_addr: None,
             min_claim_pow: 0,
+            log_level: LogLevel::default(),
             peers: vec![],
         };
         let node = start(&args).await.expect("first start");
@@ -963,6 +1006,7 @@ mod sync_tests {
             max_den: DEFAULT_MAX_DEN,
             durability: Durability::Durable,
             min_claim_pow: 0,
+            log_level: LogLevel::default(),
             peers: vec![],
         };
         let node = start(&base).await.expect("first start");
@@ -1014,6 +1058,7 @@ mod sync_tests {
             durability: Durability::Durable,
             announce_addr: None,
             min_claim_pow: 0,
+            log_level: LogLevel::default(),
             peers: vec![],
         })
         .await
@@ -1030,6 +1075,7 @@ mod sync_tests {
             durability: Durability::Durable,
             announce_addr: None,
             min_claim_pow: 0,
+            log_level: LogLevel::default(),
             peers: vec![node_a.handle.addr],
         })
         .await
@@ -1078,6 +1124,7 @@ mod sync_tests {
             durability: Durability::Durable,
             announce_addr: None,
             min_claim_pow: 4,
+            log_level: LogLevel::default(),
             peers: vec![],
         };
         let node = start(&args).await.expect("node starts");
@@ -1131,6 +1178,7 @@ mod sync_tests {
             durability: Durability::Durable,
             announce_addr: None,
             min_claim_pow: 0,
+            log_level: LogLevel::default(),
             peers: vec![],
         };
         let node = start(&base).await.expect("first start");

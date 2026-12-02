@@ -9,6 +9,7 @@ pub mod endpoint;
 pub mod error;
 pub mod frame;
 pub mod gossip;
+pub mod logging;
 pub mod noise;
 pub mod proto;
 pub mod server;

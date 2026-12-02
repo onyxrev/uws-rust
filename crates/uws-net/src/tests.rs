@@ -7,6 +7,7 @@ use crate::endpoint::{EndpointCache, EndpointRecord};
 use crate::error::NetError;
 use crate::frame::{self, opcode};
 use crate::gossip;
+use crate::logging::LogLevel;
 use crate::server::{start_server, ServerHandle, ServerOptions};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use std::net::SocketAddr;
@@ -130,6 +131,72 @@ async fn connect(node: &Node) -> Client {
     .await
     .expect("timeout")
     .expect("connect")
+}
+
+#[tokio::test]
+async fn info_logging_keeps_session_behavior_identical() {
+    // A server running at LogLevel::Info must behave exactly like the
+    // default (§6.7): same reference descriptor, same receipts, same
+    // endpoint record. Logging is observation, never behavior.
+    let dir = TestDir::new("info-logging");
+    let store = Arc::new(BlockStore::open_with_max_den(dir.path(), 32).expect("open store"));
+    let signing_key = key(70);
+    let block = uws_core::claim::derive_block(&signing_key.verifying_key().to_bytes());
+    let mut inventory = Inventory::new();
+    let mut claim = ClaimRecord {
+        seq: 0,
+        block,
+        public_key: signing_key.verifying_key().to_bytes(),
+        pow_nonce: 0,
+        previous: None,
+        next: None,
+        mirror_id: None,
+        signature: [0; 64],
+    };
+    claim.sign(&signing_key);
+    inventory.insert(claim).expect("valid claim");
+    let handle = start_server(
+        store,
+        Arc::new(Mutex::new(inventory)),
+        Arc::new(Mutex::new(EndpointCache::default())),
+        ServerOptions {
+            block,
+            signing_key: signing_key.clone(),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            log_level: LogLevel::Info,
+            ..ServerOptions::defaults()
+        },
+    )
+    .await
+    .expect("start server");
+
+    let mut client = timeout(
+        TEST_TIMEOUT,
+        Client::connect(handle.addr, &signing_key.verifying_key(), &key(200)),
+    )
+    .await
+    .expect("timeout")
+    .expect("connect");
+
+    // A nudge round trip under INFO logging: receipts byte-identical
+    // in shape to the default-level suite.
+    let receipts = timeout(TEST_TIMEOUT, client.nudge_batch(&[(1, 2, 5)]))
+        .await
+        .expect("timeout")
+        .expect("nudge");
+    assert_eq!(receipts[0].status, frame::status::ACCEPTED);
+    assert_eq!(receipts[0].new_head, 5);
+
+    // The descriptor is the reference document.
+    let described = timeout(TEST_TIMEOUT, client.describe())
+        .await
+        .expect("timeout")
+        .expect("describe");
+    assert!(
+        described.contains(&format!("\"block\":[{},{}]", block.x, block.y)),
+        "{described}"
+    );
+    handle.shutdown().await;
 }
 
 #[tokio::test]

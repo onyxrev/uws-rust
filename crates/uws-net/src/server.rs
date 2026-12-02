@@ -4,6 +4,7 @@
 use crate::banner;
 use crate::endpoint::EndpointCache;
 use crate::frame::{self, opcode};
+use crate::logging::{self, Direction, LogLevel};
 use crate::noise::NoiseSession;
 use crate::proto;
 use ed25519_dalek::SigningKey;
@@ -40,6 +41,9 @@ pub struct ServerOptions {
     /// Durable mode (§7.2): fsync the WAL before acknowledging each
     /// `NUDGE_BATCH`. Default `true` — see `ServerOptions::defaults`.
     pub sync_wal: bool,
+    /// Runtime log level (§6.7): `Error` (the default) logs failures
+    /// only; `Info` adds one line per connection and frame.
+    pub log_level: LogLevel,
     /// Maximum concurrent sessions (§6.7); excess connections are closed
     /// immediately.
     pub max_connections: usize,
@@ -65,6 +69,7 @@ impl ServerOptions {
             endpoint_timestamp: unix_now(),
             announce_address: None,
             sync_wal: true,
+            log_level: LogLevel::default(),
             max_connections: DEFAULT_MAX_CONNECTIONS,
             frame_budget: DEFAULT_FRAME_BUDGET,
         }
@@ -93,6 +98,7 @@ struct Shared {
     block: BlockId,
     signing_key: SigningKey,
     sync_wal: bool,
+    log_level: LogLevel,
     frame_budget: usize,
     sessions: Arc<Semaphore>,
 }
@@ -125,6 +131,7 @@ pub async fn start_server(
         block: options.block,
         signing_key: options.signing_key,
         sync_wal: options.sync_wal,
+        log_level: options.log_level,
         frame_budget: options.frame_budget,
         sessions: Arc::new(Semaphore::new(options.max_connections)),
     });
@@ -196,6 +203,10 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 async fn handle_conn(mut stream: TcpStream, shared: Arc<Shared>) {
+    let peer = stream
+        .peer_addr()
+        .map(|addr| addr.to_string())
+        .unwrap_or_else(|_| "unknown".to_string());
     let handshake = async {
         banner::write_banner(&mut stream).await?;
         NoiseSession::handshake_responder(&mut stream, &shared.signing_key).await
@@ -204,12 +215,19 @@ async fn handle_conn(mut stream: TcpStream, shared: Arc<Shared>) {
         .await
         .unwrap_or(Err(crate::error::NetError::Closed))
     else {
+        // §6.7: a connection that never completed the banner + Noise
+        // handshake surfaces even with logging off — it is a failure.
+        logging::emit_error(logging::handshake_failed_line(&peer));
         return;
     };
+    if shared.log_level.info() {
+        logging::emit(shared.log_level, || logging::connected_line(&peer));
+    }
     // Per-session frame budget over a fixed window (§6.7).
     let mut budget = shared.frame_budget;
     let mut window_start = tokio::time::Instant::now();
-    loop {
+    let mut frames = 0usize;
+    let reason = loop {
         let (op, payload) =
             match tokio::time::timeout(IDLE_TIMEOUT, session.recv_frame(&mut stream)).await {
                 Ok(Ok(frame)) => frame,
@@ -220,9 +238,13 @@ async fn handle_conn(mut stream: TcpStream, shared: Arc<Shared>) {
                 // closed without an `ERROR` frame. Payload-semantic
                 // violations take the `Fail::Error` path instead and
                 // keep the session alive.
-                Ok(Err(_)) => return,
-                Err(_) => return, // idle
+                Ok(Err(_)) => break "framing error",
+                Err(_) => break "idle", // idle
             };
+        frames += 1;
+        logging::emit(shared.log_level, || {
+            logging::frame_line(&peer, Direction::In, op, payload.len())
+        });
         // Budget check: refill every window, hard-stop when exhausted.
         if window_start.elapsed() >= FRAME_BUDGET_WINDOW {
             window_start = tokio::time::Instant::now();
@@ -231,27 +253,60 @@ async fn handle_conn(mut stream: TcpStream, shared: Arc<Shared>) {
         if budget == 0 {
             let payload =
                 proto::encode_error(frame::error_code::RATE_LIMITED, "frame budget exhausted");
-            let _ = session
-                .send_frame(&mut stream, opcode::ERROR, &payload)
-                .await;
-            return;
+            let _ = reply(
+                &mut session,
+                &mut stream,
+                &shared,
+                &peer,
+                opcode::ERROR,
+                &payload,
+            )
+            .await;
+            break "over budget";
         }
         budget -= 1;
-        match dispatch(&mut session, &mut stream, &shared, op, payload).await {
+        match dispatch(&mut session, &mut stream, &shared, &peer, op, payload).await {
             Ok(()) => {}
             Err(Fail::Error(code, detail)) => {
                 let payload = proto::encode_error(code, &detail);
-                if session
-                    .send_frame(&mut stream, opcode::ERROR, &payload)
-                    .await
-                    .is_err()
+                if reply(
+                    &mut session,
+                    &mut stream,
+                    &shared,
+                    &peer,
+                    opcode::ERROR,
+                    &payload,
+                )
+                .await
+                .is_err()
                 {
-                    return;
+                    break "send failed";
                 }
             }
-            Err(Fail::Close) => return,
+            Err(Fail::Close) => break "requested",
         }
-    }
+    };
+    logging::emit(shared.log_level, || {
+        logging::closed_line(&peer, frames, reason)
+    });
+}
+
+/// Send a response frame, logging it at INFO with the session's peer.
+async fn reply(
+    session: &mut NoiseSession,
+    stream: &mut TcpStream,
+    shared: &Shared,
+    peer: &str,
+    op: u8,
+    payload: &[u8],
+) -> Result<(), Fail> {
+    logging::emit(shared.log_level, || {
+        logging::frame_line(peer, Direction::Out, op, payload.len())
+    });
+    session
+        .send_frame(stream, op, payload)
+        .await
+        .map_err(|_| Fail::Close)
 }
 
 fn malformed<T>(detail: impl Into<String>) -> Result<T, Fail> {
@@ -266,6 +321,7 @@ async fn dispatch(
     session: &mut NoiseSession,
     stream: &mut TcpStream,
     shared: &Shared,
+    peer: &str,
     op: u8,
     payload: Vec<u8>,
 ) -> Result<(), Fail> {
@@ -282,10 +338,7 @@ async fn dispatch(
                 min_claim_pow,
                 &shared.store.block_hash(),
             );
-            session
-                .send_frame(stream, opcode::DESCRIBE_RESP, &json)
-                .await
-                .map_err(|_| Fail::Close)
+            reply(session, stream, shared, peer, opcode::DESCRIBE_RESP, &json).await
         }
         opcode::READ_BATCH => {
             let coords = proto::decode_read_batch(&payload)
@@ -301,10 +354,7 @@ async fn dispatch(
                 }
             }
             let resp = proto::encode_read_resp(&heads);
-            session
-                .send_frame(stream, opcode::READ_RESP, &resp)
-                .await
-                .map_err(|_| Fail::Close)
+            reply(session, stream, shared, peer, opcode::READ_RESP, &resp).await
         }
         opcode::NUDGE_BATCH => {
             let items = proto::decode_nudge_batch(&payload)
@@ -346,10 +396,7 @@ async fn dispatch(
                     .sync_wal()
                     .map_err(|e| Fail::Error(frame::error_code::INTERNAL, e.to_string()))?;
             }
-            session
-                .send_frame(stream, opcode::NUDGE_RESP, &resp)
-                .await
-                .map_err(|_| Fail::Close)
+            reply(session, stream, shared, peer, opcode::NUDGE_RESP, &resp).await
         }
         opcode::GET_CHAIN => {
             let (x, y, depth) = proto::decode_get_chain(&payload)
@@ -362,20 +409,14 @@ async fn dispatch(
                 Err(e) => return internal(e.to_string()),
             };
             let resp = proto::encode_chain_resp(&entries);
-            session
-                .send_frame(stream, opcode::CHAIN_RESP, &resp)
-                .await
-                .map_err(|_| Fail::Close)
+            reply(session, stream, shared, peer, opcode::CHAIN_RESP, &resp).await
         }
         opcode::RESOLVE_BLOCK => {
             let block = proto::decode_resolve_block(&payload)
                 .map_err(|e| Fail::Error(frame::error_code::MALFORMED, e.to_string()))?;
             let record = shared.endpoints.lock().await.get(block);
             let resp = proto::encode_resolve_resp(record.as_deref());
-            session
-                .send_frame(stream, opcode::RESOLVE_RESP, &resp)
-                .await
-                .map_err(|_| Fail::Close)
+            reply(session, stream, shared, peer, opcode::RESOLVE_RESP, &resp).await
         }
         opcode::GET_HASHES => {
             // Paginated record-hash listing (§6.6): the set's hashes
@@ -393,10 +434,7 @@ async fn dispatch(
                 .collect();
             let resp = proto::encode_hashes_resp(&page)
                 .map_err(|e| Fail::Error(frame::error_code::INTERNAL, e.to_string()))?;
-            session
-                .send_frame(stream, opcode::HASHES, &resp)
-                .await
-                .map_err(|_| Fail::Close)
+            reply(session, stream, shared, peer, opcode::HASHES, &resp).await
         }
         opcode::GET_CLAIMS => {
             let hashes = proto::decode_get_claims(&payload)
@@ -413,10 +451,7 @@ async fn dispatch(
             }
             let resp = proto::encode_claims_resp(&records)
                 .map_err(|e| Fail::Error(frame::error_code::INTERNAL, e.to_string()))?;
-            session
-                .send_frame(stream, opcode::CLAIMS_RESP, &resp)
-                .await
-                .map_err(|_| Fail::Close)
+            reply(session, stream, shared, peer, opcode::CLAIMS_RESP, &resp).await
         }
         opcode::ANNOUNCE_RECORDS => {
             // Unsolicited record-hash push (§6.6): accept without error
@@ -447,7 +482,7 @@ async fn dispatch(
                 Err(e) => Err(Fail::Error(frame::error_code::INTERNAL, e.to_string())),
             }
         }
-        opcode::READ_RECT => stream_read_rect(session, stream, shared, payload).await,
+        opcode::READ_RECT => stream_read_rect(session, stream, shared, peer, payload).await,
         _ => malformed(format!("unknown opcode 0x{op:02X}")),
     }
 }
@@ -464,6 +499,7 @@ async fn stream_read_rect(
     session: &mut NoiseSession,
     stream: &mut TcpStream,
     shared: &Shared,
+    peer: &str,
     payload: Vec<u8>,
 ) -> Result<(), Fail> {
     let (stream_id, local_x, local_y, width, height) = proto::decode_read_rect(&payload)
@@ -489,26 +525,42 @@ async fn stream_read_rect(
         pending.extend(heads);
         while pending.len() >= frame::MAX_CHUNK_WEIGHTS {
             let chunk: Vec<i32> = pending.drain(..frame::MAX_CHUNK_WEIGHTS).collect();
-            send_chunk(session, stream, stream_id, &chunk, 0).await?;
+            send_chunk(session, stream, shared, peer, stream_id, &chunk, 0).await?;
         }
     }
     // The final chunk carries IS_FINAL and MAY be empty (§6.3).
-    send_chunk(session, stream, stream_id, &pending, frame::IS_FINAL).await
+    send_chunk(
+        session,
+        stream,
+        shared,
+        peer,
+        stream_id,
+        &pending,
+        frame::IS_FINAL,
+    )
+    .await
 }
 
 async fn send_chunk(
     session: &mut NoiseSession,
     stream: &mut TcpStream,
+    shared: &Shared,
+    peer: &str,
     stream_id: u32,
     weights: &[i32],
     flags: u8,
 ) -> Result<(), Fail> {
     let payload = proto::encode_read_rect_chunk(stream_id, flags, weights)
         .map_err(|e| Fail::Error(frame::error_code::INTERNAL, e.to_string()))?;
-    session
-        .send_frame(stream, opcode::READ_RECT_CHUNK, &payload)
-        .await
-        .map_err(|_| Fail::Close)
+    reply(
+        session,
+        stream,
+        shared,
+        peer,
+        opcode::READ_RECT_CHUNK,
+        &payload,
+    )
+    .await
 }
 
 /// Unix epoch seconds, the node-local nudge timestamp (§7.2).
