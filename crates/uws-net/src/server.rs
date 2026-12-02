@@ -334,7 +334,7 @@ async fn dispatch(
             let min_claim_pow = shared.inventory.lock().await.min_pow();
             let json = proto::describe_payload(
                 shared.block,
-                shared.store.max_den(),
+                shared.store.ema_alpha_ppm(),
                 min_claim_pow,
                 &shared.store.block_hash(),
             );

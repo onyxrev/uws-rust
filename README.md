@@ -30,8 +30,9 @@ weights addressed over a 2D `int64 × int64` coordinate space.
   limits, read-only mode, and sovereign resets of any weight at any time
   (§7).
 * **Deterministic integer EMA.** Floating point is forbidden in state
-  transitions: an `int64` numerator over a `uint64` denominator, truncating
-  division, and a bounded `max_den` halving threshold (§7.1).
+  transitions: a scalar weight `alpha ∈ [0, 1]` (six fractional digits,
+  fixed-point) blends each nudge toward its value with half-away rounding —
+  `alpha = 1` makes every update a total replacement, `0` is read-only (§7.1).
 * **Authenticated transport.** Noise_XX_25519_ChaChaPoly_BLAKE2s, with the
   server's static key pinned to the claim registered in the inventory (§6.1).
 
@@ -83,7 +84,7 @@ block, and the minted claim — nothing is re-minted.
 | `--data-dir <path>` | required | Node data directory, created if missing |
 | `--listen <addr>` | `127.0.0.1:9000` | Bind address; port 0 picks a free port |
 | `--announce-addr <host:port>` | bound address | Route published in the node's Endpoint Record (§5.1). Unset, a wildcard bind announces `0.0.0.0:port` — useless as a route — so set this (a hostname is fine) when binding any-interface addresses |
-| `--max-den <uint>` | `32` | Uniform EMA halving threshold (§7.1). `0` opens the node read-only; valid range `1..=2^31` |
+| `--ema-alpha <x>` | `0.5` | Uniform EMA weight `alpha ∈ [0, 1]` (§7.1), a decimal with at most six fractional digits: `1` = every update replaces the weight entirely; `0` = read-only |
 | `--min-claim-pow <bits>` | `0` | Minimum claim difficulty (§4.5): fresh claims are minted at this difficulty, and lower-difficulty records are rejected from gossip/sync. `0..=64` |
 | `--log-level <level>` | `error` | Runtime log verbosity: `info` emits one line per connection and per received/sent opcode frame (§6.7); `error` reports failures only |
 | `--mirror-id <hex>` | none | 32-byte mirror-group hint, recorded into the claim at first mint; changing it re-issues the claim at `seq + 1` (§4.2 supersession) |

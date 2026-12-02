@@ -121,7 +121,7 @@ mod tests {
         assert!(matches!(storage, NetError::Storage(_)));
         assert_eq!(
             storage.to_string(),
-            "storage failure: nudge rejected: node is read-only (max_den = 0)"
+            "storage failure: nudge rejected: node is read-only (alpha = 0)"
         );
         assert!(storage.source().is_some());
     }

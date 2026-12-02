@@ -1,79 +1,100 @@
 //! Deterministic integer EMA state for nudged weights (RFC-0001 §7.1).
 //!
-//! Floating-point arithmetic is forbidden: the state is an `int64`
-//! numerator over a `uint64` denominator, updated by integer adds and a
-//! halving that divides with truncation toward zero. The readout divides
-//! the same way and saturates into `int32`.
+//! Floating-point arithmetic is forbidden: the transition blends the
+//! current value toward the nudged value by a fixed-point `alpha`
+//! (parts per million), with integer arithmetic only. The readout
+//! divides with truncation toward zero and saturates into `int32`.
 
-/// Default halving threshold for the denominator (§7.1).
-pub const DEFAULT_MAX_DEN: u64 = 32;
+/// Default EMA weight (§7.1): `alpha = 0.5`, i.e. 500,000 ppm.
+pub const DEFAULT_EMA_ALPHA_PPM: u64 = 500_000;
 
-/// Upper bound on a valid `max_den` (RFC-0001 §7.1): immediately before
-/// a halving the numerator can legitimately reach `max_den * 2^31`, so
-/// this bound keeps it inside `int64` with headroom. `0` (read-only) is
-/// valid and handled separately.
-pub const MAX_DEN_LIMIT: u64 = 1 << 31;
+/// Upper bound on a valid `alpha` in parts-per-million (§7.1):
+/// `alpha ∈ [0, 1]` with at most six fractional digits. `0` (read-only)
+/// is valid and handled separately.
+pub const ALPHA_PPM_LIMIT: u64 = 1_000_000;
+
+/// The fixed-point scale of `alpha`: parts per million (§7.1).
+const PPM_SCALE: u64 = 1_000_000;
+
+/// The round-half-away-from-zero bias: `PPM_SCALE / 2` (§7.1).
+const PPM_HALF: u64 = 500_000;
+
+/// Scale a signed gap `d` by `alpha_ppm / 1_000_000`, rounding half away
+/// from zero (§7.1). Pure `i64`/`u64` arithmetic: `|d| ≤ 2^32 + 1` and
+/// `alpha_ppm ≤ 1_000_000`, so the product is at most ~4.3 × 10^15 —
+/// comfortably inside `i64`.
+fn blend(alpha_ppm: u64, d: i64) -> i64 {
+    if d >= 0 {
+        ((alpha_ppm * (d as u64) + PPM_HALF) / PPM_SCALE) as i64
+    } else {
+        -(((alpha_ppm * d.unsigned_abs() + PPM_HALF) / PPM_SCALE) as i64)
+    }
+}
 
 /// Per-weight EMA state.
 ///
-/// Invariants (with `max_den == 0`, or `1 <= max_den <= MAX_DEN_LIMIT`):
-/// * `1 <= denominator <= max_den` after every `nudge`,
-/// * `|numerator| <= max_den * 2^31`, so no `int64` overflow can occur.
+/// Invariants (with `alpha_ppm == 0`, or `1 <= alpha_ppm <= LIMIT`):
+/// * the stored value stays between the observed nudged values
+///   (convexity), so `|numerator| <= 2^31 + 1` — no `i64` overflow can
+///   occur (§7.1 structural bound);
+/// * `denominator == 1` after any update (§7.1); a greater denominator
+///   can only be loaded from state written by another rule and is
+///   consumed by the readout on the next update.
 ///
-/// `max_den = 0` declares the state frozen (read-only, RFC-0001 §7.1):
+/// `alpha_ppm = 0` declares the state frozen (read-only, §7.1):
 /// `nudge` is a no-op and `head` never changes.
-///
-/// `denominator` MUST be greater than zero; `head` divides by it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EmaState {
     pub numerator: i64,
     pub denominator: u64,
-    pub max_den: u64,
+    pub alpha_ppm: u64,
 }
 
 impl EmaState {
-    /// Genesis state for the first nudge of a weight (value `v`).
+    /// Genesis state for the first nudge of a weight (value `v`), at the
+    /// default weight.
     pub fn genesis(value: i32) -> Self {
-        Self::with_max_den(value, DEFAULT_MAX_DEN)
+        Self::with_alpha(value, DEFAULT_EMA_ALPHA_PPM)
     }
 
-    /// Genesis state with an explicit halving threshold.
-    pub fn with_max_den(value: i32, max_den: u64) -> Self {
-        debug_assert!(max_den == 0 || max_den <= MAX_DEN_LIMIT);
+    /// Genesis state with an explicit EMA weight (parts per million).
+    pub fn with_alpha(value: i32, alpha_ppm: u64) -> Self {
+        debug_assert!(alpha_ppm == 0 || alpha_ppm <= ALPHA_PPM_LIMIT);
         Self {
             numerator: i64::from(value),
             denominator: 1,
-            max_den,
+            alpha_ppm,
         }
     }
 
-    /// Apply one nudge (value `v`), per the default rule of §7.1:
+    /// Apply one nudge (value `v`), per the §7.1 transition:
     ///
     /// ```c
-    /// numerator   += v;
-    /// denominator += 1;
-    /// if (denominator >= max_den) {
-    ///     numerator = numerator / 2;             // truncation toward zero
-    ///     denominator = max(denominator >> 1, 1);
-    /// }
+    /// int64_t x = head;                          // current value
+    /// int64_t d = (int64_t)v - x;                // signed gap
+    /// int64_t delta = round_half_away(alpha_ppm * d / 1_000_000);
+    /// numerator   = x + delta;
+    /// denominator = 1;
     /// ```
     ///
-    /// The halving divides (truncating toward zero) rather than shifting:
-    /// an arithmetic right shift would floor `-1 >> 1` to `-1` forever,
-    /// pinning near-zero negative weights at `-1` while `+1` decayed to
-    /// `0` — a sticky sign bias (§7.1).
-    ///
-    /// With `max_den = 0` the state is frozen (read-only): this is a no-op.
+    /// `alpha = 1` (1,000,000 ppm) makes `delta = d` exactly — every
+    /// update is total replacement. With `alpha_ppm = 0` the state is
+    /// frozen (read-only): this is a no-op.
     pub fn nudge(&mut self, value: i32) {
-        if self.max_den == 0 {
+        if self.alpha_ppm == 0 {
             return;
         }
-        self.numerator += i64::from(value);
-        self.denominator += 1;
-        if self.denominator >= self.max_den {
-            self.numerator /= 2; // truncates toward zero, like `head`
-            self.denominator = (self.denominator >> 1).max(1);
-        }
+        let x = self.value();
+        let delta = blend(self.alpha_ppm, i64::from(value) - x);
+        self.numerator = x + delta;
+        self.denominator = 1;
+    }
+
+    /// The current value: truncation toward zero (a denominator greater
+    /// than `1` — state written by another rule — is consumed here).
+    fn value(&self) -> i64 {
+        debug_assert!(self.denominator > 0);
+        self.numerator / self.denominator as i64
     }
 
     /// Current HEAD value: integer division truncating toward zero,
@@ -97,156 +118,195 @@ mod tests {
             EmaState {
                 numerator: 5,
                 denominator: 1,
-                max_den: DEFAULT_MAX_DEN
+                alpha_ppm: DEFAULT_EMA_ALPHA_PPM
             }
         );
         assert_eq!(st.head(), 5);
-        assert_eq!(DEFAULT_MAX_DEN, 32);
+        assert_eq!(DEFAULT_EMA_ALPHA_PPM, 500_000);
+        assert_eq!(ALPHA_PPM_LIMIT, 1_000_000);
     }
 
     #[test]
     fn readout_truncates_toward_zero_negative() {
-        // -3 then -4 -> numerator -7 over denominator 2 -> -3.5 -> -3.
-        let mut st = EmaState::genesis(-3);
-        st.nudge(-4);
-        assert_eq!((st.numerator, st.denominator), (-7, 2));
+        // Legacy-shaped state: -7 over 2 -> -3.5 -> -3.
+        let st = EmaState {
+            numerator: -7,
+            denominator: 2,
+            alpha_ppm: DEFAULT_EMA_ALPHA_PPM,
+        };
         assert_eq!(st.head(), -3);
     }
 
     #[test]
     fn readout_truncates_toward_zero_positive() {
-        // 3 then 4 -> 7 / 2 -> 3.
-        let mut st = EmaState::genesis(3);
-        st.nudge(4);
-        assert_eq!((st.numerator, st.denominator), (7, 2));
+        // Legacy-shaped state: 7 over 2 -> 3.
+        let st = EmaState {
+            numerator: 7,
+            denominator: 2,
+            alpha_ppm: DEFAULT_EMA_ALPHA_PPM,
+        };
         assert_eq!(st.head(), 3);
     }
 
     #[test]
-    fn halving_truncates_toward_zero() {
-        // The decay halving truncates toward zero, exactly like the
-        // readout (§7.1): -5 -> -2 and +5 -> +2, symmetric in sign. An
-        // arithmetic right shift would floor -5 to -3 and, worse, leave
-        // a sticky -1 behind (since -1 >> 1 == -1).
-        let mut st = EmaState {
-            numerator: -5,
-            denominator: 31,
-            max_den: 32,
-        };
-        st.nudge(0);
-        assert_eq!((st.numerator, st.denominator), (-2, 16)); // trunc(-2.5) = -2
-
-        let mut st = EmaState {
-            numerator: 5,
-            denominator: 31,
-            max_den: 32,
-        };
-        st.nudge(0);
-        assert_eq!((st.numerator, st.denominator), (2, 16)); // trunc(2.5) = 2
-    }
-
-    #[test]
-    fn halving_is_sign_symmetric_near_zero() {
-        // -1 and +1 both decay to 0 under repeated halving (§7.1). The
-        // floor shift would pin the negative side at -1 forever
-        // (-1 >> 1 == -1) while +1 decayed to 0 (+1 >> 1 == 0).
-        let mut neg = EmaState {
-            numerator: -1,
-            denominator: 32,
-            max_den: 32,
-        };
-        let mut pos = EmaState {
-            numerator: 1,
-            denominator: 32,
-            max_den: 32,
-        };
-        for _ in 0..8 {
-            neg.nudge(0);
-            pos.nudge(0);
-            assert_eq!(neg.numerator, -pos.numerator);
-            assert_eq!(neg.head(), -pos.head());
-        }
-        assert_eq!((neg.numerator, neg.head()), (0, 0));
-        assert_eq!((pos.numerator, pos.head()), (0, 0));
-    }
-
-    #[test]
-    fn constant_input_is_exactly_stable() {
-        let mut st = EmaState::genesis(10);
-        assert_eq!(st.head(), 10);
-        for _ in 0..50 {
-            st.nudge(10);
-            assert_eq!(st.head(), 10);
-        }
-        // After warm-up the denominator oscillates in [16, 32].
-        assert!((16..=32).contains(&st.denominator));
-    }
-
-    #[test]
-    fn extreme_constants_are_stable_without_overflow() {
-        for &v in &[i32::MAX, i32::MIN] {
-            let mut st = EmaState::genesis(v);
+    fn alpha_one_is_exact_total_replacement() {
+        // §7.1: alpha = 1 -> delta = v - x exactly, every update.
+        let mut st = EmaState::with_alpha(10, ALPHA_PPM_LIMIT);
+        assert_eq!((st.numerator, st.denominator), (10, 1));
+        for v in [7, -3, 0, i32::MAX, i32::MIN, 42] {
+            st.nudge(v);
+            assert_eq!(st.numerator, i64::from(v), "total replacement of {v}");
+            assert_eq!(st.denominator, 1);
             assert_eq!(st.head(), v);
-            for _ in 0..60 {
-                st.nudge(v);
-                assert_eq!(st.head(), v);
+        }
+        // Even from a legacy-shaped starting state.
+        let mut st = EmaState {
+            numerator: 1600,
+            denominator: 16, // value 100
+            alpha_ppm: ALPHA_PPM_LIMIT,
+        };
+        st.nudge(7);
+        assert_eq!((st.numerator, st.denominator), (7, 1));
+    }
+
+    #[test]
+    fn blend_rounds_half_away_from_zero() {
+        // delta(0.5 * 1) = 0.5 -> away from zero -> 1 (the anti-stall
+        // bias); delta(0.5 * 3) = 1.5 -> 2; delta(0.5 * 2) = 1 exact.
+        assert_eq!(blend(500_000, 1), 1);
+        assert_eq!(blend(500_000, 3), 2);
+        assert_eq!(blend(500_000, 2), 1);
+        // Sign symmetry: delta(+d) == -delta(-d), exactly.
+        for d in [1i64, 3, 5, 100, 2_147_483_647, 2_147_483_648] {
+            assert_eq!(blend(900_000, d), -blend(900_000, -d), "d = {d}");
+        }
+    }
+
+    #[test]
+    fn blend_never_overshoots_the_gap() {
+        // Convexity (§7.1): |delta| <= |d| for every alpha.
+        for alpha in [1u64, 1_000, 500_000, 999_999, 1_000_000] {
+            for d in [-2_147_483_648i64, -7, -1, 0, 1, 7, 2_147_483_648] {
+                let delta = blend(alpha, d);
+                assert!(
+                    delta.unsigned_abs() <= d.unsigned_abs(),
+                    "alpha {alpha} d {d}"
+                );
             }
-            // |numerator| <= max_den * 2^31 with max_den = 32.
-            assert!(st.numerator.unsigned_abs() <= 32 * (1u64 << 31));
+        }
+    }
+
+    #[test]
+    fn half_alpha_blends_and_never_stalls() {
+        // The anti-stall bias: a single unit of movement happens even
+        // when the scaled gap is exactly half (0 -> 1 in one nudge),
+        // and a moving target converges in finitely many steps.
+        let mut st = EmaState::with_alpha(0, 500_000);
+        st.nudge(1);
+        assert_eq!(st.head(), 1, "no fixed-point stall at half");
+        st.nudge(1);
+        assert_eq!(st.head(), 1, "exactly stable at the target");
+
+        // Rising from 0 toward 10, alpha = 0.5, away-rounded deltas:
+        // 0 -> 5 -> 8 -> 9 -> 10 -> 10 (exact fixed point).
+        let mut st = EmaState::with_alpha(0, 500_000);
+        for expected in [5, 8, 9, 10, 10] {
+            st.nudge(10);
+            assert_eq!(st.head(), expected);
+        }
+
+        // Falling back toward 0: 10 -> 5 -> 2 -> 1 -> 0 (sign-symmetric
+        // mirror of the rise, meeting 0 exactly — no sticky residue).
+        for expected in [5, 2, 1, 0] {
+            st.nudge(0);
+            assert_eq!(st.head(), expected);
+        }
+        st.nudge(0);
+        assert_eq!(st.head(), 0);
+    }
+
+    #[test]
+    fn converges_to_constant_exactly() {
+        // alpha >= 0.5: repeated constant input reaches the constant
+        // exactly (the scaled gap rounds away from zero at every step)
+        // and then stays (delta becomes 0 at the fixed point).
+        for alpha in [500_000, 900_000, 1_000_000] {
+            let mut st = EmaState::with_alpha(0, alpha);
+            for _ in 0..64 {
+                st.nudge(100);
+            }
+            assert_eq!(st.head(), 100, "alpha {alpha}");
+            st.nudge(100);
+            assert_eq!(st.head(), 100);
+        }
+        // Small alpha converges to within a rounding quantum of the
+        // target (|v - x| < 0.5/alpha scales below the half bias) and
+        // then holds stable — classic fixed-point EMA behavior, no
+        // oscillation.
+        let mut st = EmaState::with_alpha(0, 100_000);
+        for _ in 0..128 {
+            st.nudge(100);
+        }
+        let settled = st.head();
+        assert!((95..=100).contains(&settled), "settled at {settled}");
+        for _ in 0..16 {
+            st.nudge(100);
+            assert_eq!(st.head(), settled, "stable, no oscillation");
         }
     }
 
     #[test]
     fn decay_after_regime_change() {
-        // Warm up to a just-halved state: 31 nudges after genesis brings the
-        // denominator to 32 and halves back to 16 with numerator 1600.
-        let mut st = EmaState::genesis(100);
-        for _ in 0..31 {
+        // Warm to 100, then zero-nudges decay geometrically toward 0
+        // and reach it exactly in finitely many steps (no stall).
+        let mut st = EmaState::with_alpha(100, 500_000);
+        for _ in 0..32 {
             st.nudge(100);
         }
-        assert_eq!((st.numerator, st.denominator), (1600, 16));
         assert_eq!(st.head(), 100);
+        let mut steps_to_zero = 0;
+        while st.head() != 0 && steps_to_zero < 64 {
+            st.nudge(0);
+            steps_to_zero += 1;
+        }
+        assert_eq!(st.head(), 0, "reached zero in {steps_to_zero} steps");
+        assert!(steps_to_zero <= 16, "geometric decay, ~log2(100) + bias");
+    }
 
-        // Each cycle of 16 zero-nudges halves the numerator: HEAD decays
-        // geometrically, truncating toward zero, never below zero.
-        for expected in [50, 25, 12, 6, 3, 1, 0] {
-            for _ in 0..16 {
-                st.nudge(0);
+    #[test]
+    fn extreme_constants_are_stable_without_overflow() {
+        for &v in &[i32::MAX, i32::MIN] {
+            for alpha in [500_000, 1_000_000] {
+                let mut st = EmaState::with_alpha(v, alpha);
+                assert_eq!(st.head(), v);
+                for _ in 0..60 {
+                    st.nudge(v);
+                    assert_eq!(st.head(), v);
+                }
+                // Convexity bound (§7.1): |numerator| <= 2^31 + 1.
+                assert!(st.numerator.unsigned_abs() <= (1u64 << 31) + 1);
             }
-            assert_eq!(st.head(), expected);
         }
     }
 
     #[test]
-    fn denominator_stays_bounded_under_random_input() {
-        let mut seed = 0x853C_49E6_748F_EA9Du64;
-        let mut st = EmaState::genesis(0);
-        for _ in 0..10_000 {
-            seed = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            st.nudge(seed as u32 as i32);
-            assert!((1..=32).contains(&st.denominator));
-            assert!(st.numerator.unsigned_abs() <= 32 * (1u64 << 31));
-        }
+    fn legacy_denominator_is_consumed_by_the_readout() {
+        // State written by another rule (denominator > 1) blends from
+        // its readout value and collapses the denominator to 1.
+        let mut st = EmaState {
+            numerator: 1600,
+            denominator: 16, // value 100
+            alpha_ppm: 500_000,
+        };
+        st.nudge(0); // 100 + round_away(0.5 * -100) = 100 - 50 = 50
+        assert_eq!((st.numerator, st.denominator), (50, 1));
+        assert_eq!(st.head(), 50);
     }
 
     #[test]
-    fn max_den_one_gives_half_life_ema() {
-        // max_den = 1: every nudge halves, an EMA with alpha = 1/2.
-        let mut st = EmaState::with_max_den(10, 1);
-        st.nudge(6); // (10 + 6) / 2 = 8
-        assert_eq!((st.numerator, st.denominator), (8, 1));
-        st.nudge(7); // (8 + 7) / 2 = 7 (truncation toward zero)
-        assert_eq!(st.head(), 7);
-        st.nudge(-20); // (7 - 20) / 2 = -6.5 -> truncates to -6
-        assert_eq!(st.head(), -6);
-    }
-
-    #[test]
-    fn max_den_zero_freezes_the_state() {
-        // max_den = 0 declares a read-only weight: nudges are no-ops.
-        let mut st = EmaState::with_max_den(5, 0);
+    fn alpha_zero_freezes_the_state() {
+        // alpha_ppm = 0 declares a read-only weight: nudges are no-ops.
+        let mut st = EmaState::with_alpha(5, 0);
         assert_eq!(st.head(), 5);
         for _ in 0..10 {
             st.nudge(-9);
@@ -255,7 +315,7 @@ mod tests {
                 EmaState {
                     numerator: 5,
                     denominator: 1,
-                    max_den: 0
+                    alpha_ppm: 0
                 }
             );
         }
@@ -263,43 +323,32 @@ mod tests {
     }
 
     #[test]
-    fn max_den_two_cycles_denominator() {
-        let mut st = EmaState::with_max_den(10, 2);
-        st.nudge(10); // (20, 2) -> halve -> (10, 1)
-        assert_eq!((st.numerator, st.denominator), (10, 1));
-        st.nudge(0); // (10, 2) -> halve -> (5, 1)
-        assert_eq!((st.numerator, st.denominator), (5, 1));
-    }
-
-    #[test]
-    fn max_den_at_the_limit_is_safe() {
-        // RFC-0001 §7.1 upper bound: at max_den = 2^31 the peak
-        // numerator (max_den * 2^31 = 2^62) stays inside int64.
-        let mut st = EmaState::with_max_den(i32::MAX, MAX_DEN_LIMIT);
-        assert_eq!(MAX_DEN_LIMIT, 1u64 << 31);
-        for _ in 0..100 {
-            st.nudge(i32::MAX);
-        }
-        // 101 constant nudges: far from any halving (the denominator
-        // would need 2^31 nudges), and comfortably inside int64.
-        assert!(st.numerator <= (MAX_DEN_LIMIT as i64) * (1 << 31));
-        assert_eq!(st.head(), i32::MAX);
-    }
-
-    #[test]
     fn readout_saturates_at_i32_bounds() {
         let high = EmaState {
             numerator: i64::from(i32::MAX) + 5,
             denominator: 1,
-            max_den: DEFAULT_MAX_DEN,
+            alpha_ppm: DEFAULT_EMA_ALPHA_PPM,
         };
         assert_eq!(high.head(), i32::MAX);
 
         let low = EmaState {
             numerator: i64::from(i32::MIN) - 5,
             denominator: 1,
-            max_den: DEFAULT_MAX_DEN,
+            alpha_ppm: DEFAULT_EMA_ALPHA_PPM,
         };
         assert_eq!(low.head(), i32::MIN);
+    }
+
+    #[test]
+    fn blend_overflow_is_impossible() {
+        // The structural bound exercised at its extremes: the widest
+        // possible gap scaled by the full alpha stays far inside i64.
+        let widest = blend(1_000_000, 2_147_483_648);
+        assert_eq!(widest, 2_147_483_648);
+        // The largest intermediate product: alpha * |d| + bias.
+        assert_eq!(
+            1_000_000u64 * 2_147_483_649 + 500_000,
+            2_147_483_649_500_000u64
+        );
     }
 }

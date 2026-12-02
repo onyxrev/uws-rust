@@ -14,7 +14,7 @@ use tokio::sync::Mutex;
 use uws_core::claim::{derive_block, ClaimRecord};
 use uws_core::coords::BlockId;
 use uws_core::dag::Inventory;
-use uws_core::ema::MAX_DEN_LIMIT;
+use uws_core::ema::ALPHA_PPM_LIMIT;
 use uws_net::endpoint::EndpointCache;
 use uws_net::logging::LogLevel;
 use uws_net::server::{start_server, ServerHandle, ServerOptions};
@@ -26,8 +26,40 @@ pub use claims::ClaimsFile;
 /// Default bind address when `--listen` is not given.
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:9000";
 
-/// Default EMA halving threshold (RFC-0001 §7.1).
-pub const DEFAULT_MAX_DEN: u64 = 32;
+/// Default EMA weight (RFC-0001 §7.1): `alpha = 0.5`, in parts-per-million.
+pub const DEFAULT_EMA_ALPHA_PPM: u64 = 500_000;
+
+/// Parse an exact decimal `alpha` in `[0, 1]` (§7.1) into parts-per-
+/// million — pure integer arithmetic, never a float. At most six
+/// fractional digits; trailing digits beyond six are rejected rather
+/// than silently rounded.
+pub fn parse_alpha_ppm(value: &str) -> Option<u64> {
+    let (whole, frac) = match value.split_once('.') {
+        Some((w, f)) => (w, f),
+        None => (value, ""),
+    };
+    if whole.is_empty() || !whole.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if frac.len() > 6 {
+        return None;
+    }
+    let whole: u64 = whole.parse().ok()?;
+    let mut frac_digits = frac.to_string();
+    while frac_digits.len() < 6 {
+        frac_digits.push('0');
+    }
+    let frac: u64 = if frac_digits.is_empty() {
+        0
+    } else {
+        frac_digits.parse().ok()?
+    };
+    let ppm = whole * 1_000_000 + frac;
+    (ppm <= ALPHA_PPM_LIMIT).then_some(ppm)
+}
 
 /// Upper bound on `--min-claim-pow` (RFC-0001 §4.5): difficulty is the
 /// leading zero bits of the claim's PoW hash, and a 64-bit nonce space
@@ -52,8 +84,10 @@ pub const USAGE: &str = "uws-node: serve one UWS block
 --mirror-id <hex>   32-byte mirror group identifier [optional; recorded
                     into the claim at first mint; changing it re-issues
                     the claim at seq + 1 (§4.2 supersession)]
---max-den <uint>    uniform EMA halving threshold; 0 = read-only;
-                    1..=2147483648 [default: 32]
+--ema-alpha <x>     uniform EMA weight alpha in [0, 1] (§7.1), a
+                    decimal with at most six fractional digits:
+                    1 = every update replaces the weight entirely,
+                    0.5 = blend half the gap (default), 0 = read-only
 --log-level <level> runtime log verbosity: INFO logs connections and
                     every received/sent opcode frame; ERROR logs
                     failures only [default: error]
@@ -93,7 +127,7 @@ pub struct Args {
     /// announces the bound socket address.
     pub announce_addr: Option<String>,
     pub mirror_id: Option<[u8; 32]>,
-    pub max_den: u64,
+    pub ema_alpha_ppm: u64,
     /// Minimum claim difficulty (§4.5): fresh claims are minted at this
     /// difficulty and lower-difficulty records are rejected on ingest.
     pub min_claim_pow: u32,
@@ -121,7 +155,7 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
         .expect("default listen address is valid");
     let mut announce_addr: Option<String> = None;
     let mut mirror_id = None;
-    let mut max_den = DEFAULT_MAX_DEN;
+    let mut ema_alpha_ppm = DEFAULT_EMA_ALPHA_PPM;
     let mut min_claim_pow = 0u32;
     let mut log_level = LogLevel::default();
     let mut durability = Durability::Durable;
@@ -164,15 +198,14 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
                         .map_err(|_| format!("{arg}: must be exactly 32 bytes of hex"))?,
                 );
             }
-            "--max-den" => {
+            "--ema-alpha" => {
                 let value = next_value(&mut args, arg)?;
-                max_den = value.parse().map_err(|_| format!("{arg}: not a uint"))?;
-                if max_den > MAX_DEN_LIMIT {
-                    return Err(format!(
-                        "{arg}: {max_den} exceeds the RFC-0001 §7.1 bound {MAX_DEN_LIMIT} \
-                         (0 = read-only, or 1..={MAX_DEN_LIMIT})"
-                    ));
-                }
+                ema_alpha_ppm = parse_alpha_ppm(&value).ok_or_else(|| {
+                    format!(
+                        "{arg}: {value:?} is not an alpha in [0, 1] with at most six \
+                             fractional digits (§7.1; 0 = read-only)"
+                    )
+                })?;
             }
             "--min-claim-pow" => {
                 let value = next_value(&mut args, arg)?;
@@ -212,7 +245,7 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
         listen,
         announce_addr,
         mirror_id,
-        max_den,
+        ema_alpha_ppm,
         min_claim_pow,
         log_level,
         durability,
@@ -442,7 +475,7 @@ pub async fn start(args: &Args) -> Result<RunningNode, String> {
     let block = derive_block(&signing_key.verifying_key().to_bytes());
 
     let store = Arc::new(
-        BlockStore::open_with_max_den(&args.data_dir, args.max_den)
+        BlockStore::open_with_alpha(&args.data_dir, args.ema_alpha_ppm)
             .map_err(|e| format!("opening the block store: {e}"))?,
     );
 
@@ -633,7 +666,7 @@ mod tests {
         assert_eq!(args.listen, DEFAULT_LISTEN.parse::<SocketAddr>().unwrap());
         assert_eq!(args.announce_addr, None);
         assert_eq!(args.mirror_id, None);
-        assert_eq!(args.max_den, DEFAULT_MAX_DEN);
+        assert_eq!(args.ema_alpha_ppm, DEFAULT_EMA_ALPHA_PPM);
         assert_eq!(args.min_claim_pow, 0);
         assert_eq!(args.log_level, LogLevel::default());
         assert!(args.peers.is_empty());
@@ -672,8 +705,8 @@ mod tests {
             "info",
             "--mirror-id",
             "abababababababababababababababababababababababababababababababab",
-            "--max-den",
-            "0",
+            "--ema-alpha",
+            "0.0625",
             "--min-claim-pow",
             "24",
             "--peer",
@@ -689,7 +722,7 @@ mod tests {
         );
         assert_eq!(args.log_level, LogLevel::Info);
         assert_eq!(args.mirror_id, Some([0xAB; 32]));
-        assert_eq!(args.max_den, 0);
+        assert_eq!(args.ema_alpha_ppm, 62_500);
         assert_eq!(args.min_claim_pow, 24);
         assert_eq!(
             args.peers,
@@ -775,7 +808,7 @@ mod tests {
         assert!(parse_args(&argv(&[])).is_ok());
         // Legacy coordinate flags are unknown flags now.
         assert!(parse_args(&argv(&["--block-x", "x", "--block-y", "1"])).is_err());
-        assert!(parse_args(&argv(&["--max-den", "-1"])).is_err());
+        assert!(parse_args(&argv(&["--ema-alpha", "-1"])).is_err());
         assert!(parse_args(&argv(&["--mirror-id", "zz"])).is_err());
         assert!(parse_args(&argv(&["--mirror-id", &to_hex(&[0xAB; 31]),])).is_err());
         assert!(parse_args(&argv(&["--block-x", "1", "--block-y", "1", "--nonsense"])).is_err());
@@ -784,14 +817,46 @@ mod tests {
     }
 
     #[test]
-    fn max_den_is_bounded() {
-        // RFC-0001 §7.1: 0 (read-only) and 1..=2^31 are the valid range.
-        let at_limit = parse_args(&argv(&["--max-den", "2147483648"])).unwrap();
-        assert_eq!(at_limit.max_den, MAX_DEN_LIMIT);
-        let err = parse_args(&argv(&["--max-den", "2147483649"])).unwrap_err();
-        assert!(err.contains("§7.1"), "{err}");
-        assert!(parse_args(&argv(&["--max-den", "18446744073709551615"])).is_err());
-        assert_eq!(parse_args(&argv(&["--max-den", "0"])).unwrap().max_den, 0);
+    fn ema_alpha_parses_exactly() {
+        // §7.1: alpha in [0, 1], at most six fractional digits, parsed
+        // into parts-per-million with pure integer arithmetic.
+        assert_eq!(parse_alpha_ppm("1"), Some(1_000_000));
+        assert_eq!(parse_alpha_ppm("1.0"), Some(1_000_000));
+        assert_eq!(parse_alpha_ppm("0.5"), Some(500_000));
+        assert_eq!(parse_alpha_ppm("0.0625"), Some(62_500));
+        assert_eq!(parse_alpha_ppm("0.000001"), Some(1));
+        assert_eq!(parse_alpha_ppm("0"), Some(0));
+        assert_eq!(parse_alpha_ppm("0.0"), Some(0));
+        // Out of range or malformed.
+        assert_eq!(parse_alpha_ppm("1.5"), None);
+        assert_eq!(parse_alpha_ppm("2"), None);
+        assert_eq!(parse_alpha_ppm("-0.5"), None);
+        assert_eq!(parse_alpha_ppm("0.1234567"), None, "seven digits");
+        assert_eq!(parse_alpha_ppm("zz"), None);
+        assert_eq!(parse_alpha_ppm(""), None);
+        assert_eq!(parse_alpha_ppm(".5"), None, "requires a whole part");
+
+        // The CLI accepts the same values and defaults to 0.5.
+        assert_eq!(
+            parse_args(&argv(&["--ema-alpha", "1"]))
+                .unwrap()
+                .ema_alpha_ppm,
+            1_000_000
+        );
+        assert_eq!(
+            parse_args(&argv(&["--ema-alpha", "0"]))
+                .unwrap()
+                .ema_alpha_ppm,
+            0
+        );
+        let err = parse_args(&argv(&["--ema-alpha", "1.5"])).unwrap_err();
+        assert!(err.contains("not an alpha"), "{err}");
+        assert!(parse_args(&argv(&["--ema-alpha", "0.1234567"])).is_err());
+        assert!(parse_args(&argv(&["--ema-alpha"])).is_err());
+        assert_eq!(
+            parse_args(&argv(&[])).unwrap().ema_alpha_ppm,
+            DEFAULT_EMA_ALPHA_PPM
+        );
     }
 
     #[test]
@@ -842,7 +907,7 @@ mod tests {
             data_dir: dir.0.clone(),
             listen: "127.0.0.1:0".parse().unwrap(),
             mirror_id: None,
-            max_den: DEFAULT_MAX_DEN,
+            ema_alpha_ppm: DEFAULT_EMA_ALPHA_PPM,
             durability: Durability::Durable,
             announce_addr: None,
             min_claim_pow: 0,
@@ -914,7 +979,7 @@ mod sync_tests {
             data_dir: dir.0.clone(),
             listen: "127.0.0.1:0".parse().unwrap(),
             mirror_id: None,
-            max_den: DEFAULT_MAX_DEN,
+            ema_alpha_ppm: DEFAULT_EMA_ALPHA_PPM,
             durability: Durability::Durable,
             announce_addr: None,
             min_claim_pow: 0,
@@ -963,7 +1028,7 @@ mod sync_tests {
             data_dir: dir.0.clone(),
             listen: "127.0.0.1:0".parse().unwrap(),
             mirror_id: None,
-            max_den: DEFAULT_MAX_DEN,
+            ema_alpha_ppm: DEFAULT_EMA_ALPHA_PPM,
             durability: Durability::Durable,
             announce_addr: None,
             min_claim_pow: 0,
@@ -1003,7 +1068,7 @@ mod sync_tests {
             listen: "127.0.0.1:0".parse().unwrap(),
             announce_addr: None,
             mirror_id: Some([0xAB; 32]),
-            max_den: DEFAULT_MAX_DEN,
+            ema_alpha_ppm: DEFAULT_EMA_ALPHA_PPM,
             durability: Durability::Durable,
             min_claim_pow: 0,
             log_level: LogLevel::default(),
@@ -1054,7 +1119,7 @@ mod sync_tests {
             data_dir: dir_a.0.clone(),
             listen: "127.0.0.1:0".parse().unwrap(),
             mirror_id: None,
-            max_den: DEFAULT_MAX_DEN,
+            ema_alpha_ppm: DEFAULT_EMA_ALPHA_PPM,
             durability: Durability::Durable,
             announce_addr: None,
             min_claim_pow: 0,
@@ -1071,7 +1136,7 @@ mod sync_tests {
             data_dir: dir_b.0.clone(),
             listen: "127.0.0.1:0".parse().unwrap(),
             mirror_id: None,
-            max_den: DEFAULT_MAX_DEN,
+            ema_alpha_ppm: DEFAULT_EMA_ALPHA_PPM,
             durability: Durability::Durable,
             announce_addr: None,
             min_claim_pow: 0,
@@ -1120,7 +1185,7 @@ mod sync_tests {
             data_dir: dir.0.clone(),
             listen: "127.0.0.1:0".parse().unwrap(),
             mirror_id: None,
-            max_den: DEFAULT_MAX_DEN,
+            ema_alpha_ppm: DEFAULT_EMA_ALPHA_PPM,
             durability: Durability::Durable,
             announce_addr: None,
             min_claim_pow: 4,
@@ -1174,7 +1239,7 @@ mod sync_tests {
             data_dir: dir.0.clone(),
             listen: "127.0.0.1:0".parse().unwrap(),
             mirror_id: None,
-            max_den: DEFAULT_MAX_DEN,
+            ema_alpha_ppm: DEFAULT_EMA_ALPHA_PPM,
             durability: Durability::Durable,
             announce_addr: None,
             min_claim_pow: 0,

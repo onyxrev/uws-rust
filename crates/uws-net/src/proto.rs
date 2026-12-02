@@ -101,24 +101,40 @@ impl<'a> PayloadReader<'a> {
 // ---------------------------------------------------------------- DESCRIBE
 
 /// The `DESCRIBE_RESP` JSON document (§6.5), built by hand: fixed schema,
-/// integer-only values, no escaping needed.
+/// no escaping needed. `default_ema_alpha` is rendered as an exact
+/// decimal in `[0, 1]` (§7.1) from parts-per-million — never a float.
 pub fn describe_payload(
     block: BlockId,
-    max_den: u64,
+    alpha_ppm: u64,
     min_claim_pow: u32,
     block_hash: &[u8; 32],
 ) -> Vec<u8> {
     format!(
         "{{\"spec\":\"UWS/1.0 RFC-0001\",\"block\":[{},{}],\"block_hash\":\"{}\",\
-         \"default_max_den\":{},\"min_claim_pow\":{},\
+         \"default_ema_alpha\":{},\"min_claim_pow\":{},\
          \"opcodes\":[\"READ_BATCH\",\"NUDGE_BATCH\",\"READ_RECT\",\"GET_CHAIN\",\"RESOLVE_BLOCK\"]}}",
         block.x,
         block.y,
         to_hex(block_hash),
-        max_den,
+        alpha_decimal(alpha_ppm),
         min_claim_pow
     )
     .into_bytes()
+}
+
+/// Render `alpha_ppm` as an exact decimal string in `[0, 1]` (§7.1):
+/// trailing zeros trimmed, `1_000_000` as `1`, `0` as `0`.
+pub fn alpha_decimal(alpha_ppm: u64) -> String {
+    let whole = alpha_ppm / 1_000_000;
+    let frac = alpha_ppm % 1_000_000;
+    if frac == 0 {
+        return whole.to_string();
+    }
+    let mut digits = format!("{frac:06}");
+    while digits.ends_with('0') {
+        digits.pop();
+    }
+    format!("{whole}.{digits}")
 }
 
 /// Lowercase hex encoding.
@@ -797,17 +813,25 @@ mod tests {
     #[test]
     fn describe_payload_is_the_reference_document() {
         let block_hash = [0x0A; 32];
-        let payload = describe_payload(BlockId { x: 12, y: -4 }, 32, 0, &block_hash);
+        let payload = describe_payload(BlockId { x: 12, y: -4 }, 500_000, 0, &block_hash);
         let expected = format!(
             "{{\"spec\":\"UWS/1.0 RFC-0001\",\"block\":[12,-4],\"block_hash\":\"{}\",\
-             \"default_max_den\":32,\"min_claim_pow\":0,\
+             \"default_ema_alpha\":0.5,\"min_claim_pow\":0,\
              \"opcodes\":[\"READ_BATCH\",\"NUDGE_BATCH\",\"READ_RECT\",\"GET_CHAIN\",\"RESOLVE_BLOCK\"]}}",
             to_hex(&block_hash)
         );
         assert_eq!(String::from_utf8(payload).unwrap(), expected);
 
+        // alpha_decimal: exact rendering, trailing zeros trimmed.
+        assert_eq!(alpha_decimal(1_000_000), "1");
+        assert_eq!(alpha_decimal(500_000), "0.5");
+        assert_eq!(alpha_decimal(62_500), "0.0625");
+        assert_eq!(alpha_decimal(0), "0");
+        assert_eq!(alpha_decimal(1), "0.000001");
+        assert_eq!(alpha_decimal(900_000), "0.9");
+
         // A public node advertises its enforced claim difficulty (§6.5).
-        let payload = describe_payload(BlockId { x: 12, y: -4 }, 32, 24, &[0; 32]);
+        let payload = describe_payload(BlockId { x: 12, y: -4 }, 500_000, 24, &[0; 32]);
         assert!(String::from_utf8(payload)
             .unwrap()
             .contains("\"min_claim_pow\":24"));

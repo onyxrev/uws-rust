@@ -153,13 +153,13 @@ class Proxy:
 class Node:
     """A running uws-node process."""
 
-    def __init__(self, max_den=32, peers=(), min_claim_pow=0):
+    def __init__(self, ema_alpha="0.5", peers=(), min_claim_pow=0):
         self.data_dir = tempfile.mkdtemp(prefix="uws-pytest-")
         cmd = [
             str(UWS_NODE),
             "--data-dir", self.data_dir,
             "--listen", "127.0.0.1:0",
-            "--max-den", str(max_den),
+            "--ema-alpha", str(ema_alpha),
             "--min-claim-pow", str(min_claim_pow),
         ]
         for peer in peers:
@@ -249,7 +249,7 @@ def test_describe(proxy, node):
         "spec": "UWS/1.0 RFC-0001",
         "block": list(node.block),
         "block_hash": "0" * 64,
-        "default_max_den": 32,
+        "default_ema_alpha": 0.5,
         "min_claim_pow": 0,
         "opcodes": ["READ_BATCH", "NUDGE_BATCH", "READ_RECT", "GET_CHAIN", "RESOLVE_BLOCK"],
     }, f"unexpected descriptor: {doc}"
@@ -364,7 +364,7 @@ def test_dag_sync_between_nodes(node_a):
 
 
 def test_read_only_node():
-    ro = Node(max_den=0)
+    ro = Node(ema_alpha="0")
     try:
         proxy = Proxy(ro.addr, ro.identity, "cd" * 32)
         try:
@@ -382,7 +382,7 @@ def test_read_only_node():
             (count,) = struct.unpack_from("<I", payload)
             heads = np.frombuffer(payload[4 : 4 + 4 * count], dtype="<i4")
             assert heads.tolist() == [0, 0]
-            print("  read-only node (--max-den 0): nudges REJECTED, reads served ✓")
+            print("  read-only node (--ema-alpha 0): nudges REJECTED, reads served ✓")
         finally:
             proxy.quit()
     finally:

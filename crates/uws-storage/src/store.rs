@@ -28,7 +28,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 use uws_core::claim::ZERO_HASH;
-use uws_core::ema::{EmaState, DEFAULT_MAX_DEN, MAX_DEN_LIMIT};
+use uws_core::ema::{EmaState, ALPHA_PPM_LIMIT, DEFAULT_EMA_ALPHA_PPM};
 
 /// Block edge in weights: `2^19 = 524,288`.
 pub const BLOCK_DIM: u32 = 1 << 19;
@@ -143,27 +143,29 @@ pub struct BlockStore {
     /// last, at most `CHAIN_RETAIN` per weight: the `GET_CHAIN` index
     /// that keeps a chain read O(depth) instead of O(WAL file).
     chain_index: Mutex<HashMap<(u32, u32), VecDeque<u64>>>,
-    /// Uniform EMA halving threshold. Node configuration, not persisted
-    /// state: `0` declares the node read-only (RFC-0001 §7.1).
-    max_den: u64,
+    /// Uniform EMA weight in parts-per-million (§7.1). Node
+    /// configuration, not persisted state: `0` declares the node
+    /// read-only.
+    ema_alpha_ppm: u64,
 }
 
 impl BlockStore {
-    /// Open a block store with the default EMA threshold (`max_den = 32`).
+    /// Open a block store at the default EMA weight (`alpha = 0.5`).
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, StorageError> {
-        Self::open_with_max_den(dir, DEFAULT_MAX_DEN)
+        Self::open_with_alpha(dir, DEFAULT_EMA_ALPHA_PPM)
     }
 
-    /// Open a block store with a uniform EMA halving threshold.
+    /// Open a block store with a uniform EMA weight (§7.1), in
+    /// parts-per-million: `1_000_000` is `alpha = 1` (total
+    /// replacement), `500_000` is `alpha = 0.5`.
     ///
-    /// `max_den = 0` opens the node read-only: nudges are rejected, reads
-    /// and the WAL hash chain remain available (RFC-0001 §7.1). Any
-    /// value above `MAX_DEN_LIMIT` (`2^31`) is rejected: the EMA
-    /// numerator can legitimately reach `max_den * 2^31` before a
-    /// halving, and larger values would overflow `int64`.
-    pub fn open_with_max_den(dir: impl AsRef<Path>, max_den: u64) -> Result<Self, StorageError> {
-        if max_den != 0 && max_den > MAX_DEN_LIMIT {
-            return Err(StorageError::InvalidMaxDen { max_den });
+    /// `alpha = 0` opens the node read-only: nudges are rejected, reads
+    /// and the WAL hash chain remain available (§7.1). Any value above
+    /// `1_000_000` is rejected — `alpha` has at most six fractional
+    /// digits by construction.
+    pub fn open_with_alpha(dir: impl AsRef<Path>, alpha_ppm: u64) -> Result<Self, StorageError> {
+        if alpha_ppm > ALPHA_PPM_LIMIT {
+            return Err(StorageError::InvalidEmaAlpha { alpha_ppm });
         }
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
@@ -206,7 +208,7 @@ impl BlockStore {
                     ema: EmaState {
                         numerator: e.numerator,
                         denominator: e.denominator,
-                        max_den,
+                        alpha_ppm,
                     },
                     last_hash: e.last_hash,
                 };
@@ -232,7 +234,7 @@ impl BlockStore {
                     if *gen == current_gen {
                         index_chain_entry(&mut chain_index, (entry.local_x, entry.local_y), offset);
                     }
-                    replay_entry(&shards, &heads, &mut dirty, max_den, entry)?;
+                    replay_entry(&shards, &heads, &mut dirty, alpha_ppm, entry)?;
                     offset += wal::WAL_ENTRY_SIZE as u64;
                 }
             }
@@ -256,7 +258,7 @@ impl BlockStore {
             wal: Mutex::new(wal),
             dirty: Mutex::new(dirty),
             chain_index: Mutex::new(chain_index),
-            max_den,
+            ema_alpha_ppm: alpha_ppm,
         })
     }
 
@@ -274,7 +276,7 @@ impl BlockStore {
         timestamp: i64,
     ) -> Result<NudgeReceipt, StorageError> {
         check_coord(local_x, local_y)?;
-        if self.max_den == 0 {
+        if self.ema_alpha_ppm == 0 {
             // Read-only node (RFC-0001 §7.1): reject without touching
             // the EMA state, the HEAD array, or the WAL.
             return Err(StorageError::ReadOnly);
@@ -294,7 +296,7 @@ impl BlockStore {
                 ema.nudge(value);
                 (ema, meta.last_hash)
             }
-            None => (EmaState::with_max_den(value, self.max_den), ZERO_HASH),
+            None => (EmaState::with_alpha(value, self.ema_alpha_ppm), ZERO_HASH),
         };
         let head = ema.head();
         let entry = WalEntry {
@@ -360,7 +362,7 @@ impl BlockStore {
     /// `numerator = head`, `denominator = 1`) committed through the same
     /// path as a nudge. Durable, folded into the block hash, and the
     /// weight's new EMA state, so later nudges build on it. Read-only
-    /// nodes allow resets: `max_den = 0` gates the wire, not the operator.
+    /// nodes allow resets: `alpha = 0` gates the wire, not the operator.
     pub fn write_head(
         &self,
         local_x: u32,
@@ -396,7 +398,7 @@ impl BlockStore {
                 ema: EmaState {
                     numerator: i64::from(head),
                     denominator: 1,
-                    max_den: self.max_den,
+                    alpha_ppm: self.ema_alpha_ppm,
                 },
                 last_hash: head_hash,
             },
@@ -497,15 +499,15 @@ impl BlockStore {
         handle.sync_all().map_err(StorageError::Io)
     }
 
-    /// The node's uniform EMA halving threshold; `0` for a read-only node
-    /// (the `DESCRIBE` `default_max_den` field, RFC-0001 §6.5).
-    pub fn max_den(&self) -> u64 {
-        self.max_den
+    /// The node's uniform EMA weight in parts-per-million; `0` for a
+    /// read-only node (the `DESCRIBE` `default_ema_alpha` field, §6.5).
+    pub fn ema_alpha_ppm(&self) -> u64 {
+        self.ema_alpha_ppm
     }
 
-    /// Whether the node rejects all nudges (`max_den = 0`).
+    /// Whether the node rejects all nudges (`alpha = 0`).
     pub fn is_read_only(&self) -> bool {
-        self.max_den == 0
+        self.ema_alpha_ppm == 0
     }
 
     /// One rollup cycle: rotate the WAL, flush dirty tiles, persist the
@@ -587,7 +589,7 @@ fn replay_entry(
     shards: &[Mutex<Shard>],
     heads: &HeadArray,
     dirty: &mut HashSet<u64>,
-    max_den: u64,
+    alpha_ppm: u64,
     entry: WalEntry,
 ) -> Result<(), StorageError> {
     let coord = (entry.local_x, entry.local_y);
@@ -620,7 +622,7 @@ fn replay_entry(
             ema: EmaState {
                 numerator: entry.numerator,
                 denominator: entry.denominator,
-                max_den,
+                alpha_ppm,
             },
             last_hash: entry_hash,
         },
@@ -733,10 +735,10 @@ mod tests {
         assert_eq!(store.last_head_hash(10, 20).unwrap(), Some(r1.head_hash));
 
         let r2 = store.nudge(10, 20, 7, 1001).unwrap();
-        // EMA: numerator 12, denominator 2 -> head 6.
+        // §7.1 alpha = 0.5: 5 + round_away(0.5 * (7 - 5)) = 6, den 1.
         assert_eq!(r2.new_head, 6);
         let ema = store.ema_state(10, 20).unwrap().unwrap();
-        assert_eq!((ema.numerator, ema.denominator), (12, 2));
+        assert_eq!((ema.numerator, ema.denominator), (6, 1));
         assert_eq!(store.last_head_hash(10, 20).unwrap(), Some(r2.head_hash));
         assert_eq!(store.ema_state(999, 999).unwrap(), None);
         assert_eq!(store.last_head_hash(999, 999).unwrap(), None);
@@ -805,10 +807,11 @@ mod tests {
                 .map(|i| store.nudge(7, 8, i, 10_000 + i as i64).unwrap())
                 .collect::<Vec<_>>()
         };
-        // EMA of 0, 1, 2, 3, 4: heads 0, 0, 1, 1, 2.
+        // §7.1 alpha = 0.5: 0, 0->1, 1->2, 2->3, 3->4 (each step
+        // closes half the gap, rounded away from zero — no stall).
         assert_eq!(
             receipts.iter().map(|r| r.new_head).collect::<Vec<_>>(),
-            vec![0, 0, 1, 1, 2]
+            vec![0, 1, 2, 3, 4]
         );
 
         let store = BlockStore::open(dir.path()).unwrap();
@@ -816,7 +819,7 @@ mod tests {
             store.last_head_hash(7, 8).unwrap(),
             Some(receipts[4].head_hash)
         );
-        assert_eq!(store.read_point(7, 8).unwrap(), 2);
+        assert_eq!(store.read_point(7, 8).unwrap(), 4);
 
         // The chain continues after recovery.
         let r = store.nudge(7, 8, 42, 20_000).unwrap();
@@ -876,13 +879,13 @@ mod tests {
             assert!(store.rollup().is_err(), "injected snapshot failure");
             // The store keeps serving; every acked nudge stays durable.
             let receipt = store.nudge(1, 1, 7, 2).unwrap();
-            assert_eq!(receipt.new_head, 6); // (5 + 7) / 2
+            assert_eq!(receipt.new_head, 6); // 5 + round_away(0.5 * 2)
             (receipt, store.block_hash())
         };
         let store = BlockStore::open(dir.path()).unwrap();
         assert_eq!(store.read_point(1, 1).unwrap(), 6);
         let ema = store.ema_state(1, 1).unwrap().unwrap();
-        assert_eq!((ema.numerator, ema.denominator), (12, 2)); // head = 12 / 2
+        assert_eq!((ema.numerator, ema.denominator), (6, 1)); // §7.1: den 1
         assert_eq!(store.last_head_hash(1, 1).unwrap(), Some(receipt.head_hash));
         // The block hash the client observed is exactly what recovery
         // recomputes (snapshot hash + the surviving WAL entry).
@@ -890,7 +893,7 @@ mod tests {
         // The chain continues seamlessly on top of the recovered state.
         let r = store.nudge(1, 1, 4, 3).unwrap();
         assert_eq!(store.last_head_hash(1, 1).unwrap(), Some(r.head_hash));
-        assert_eq!(store.read_point(1, 1).unwrap(), 5); // (6 + 4) / 2
+        assert_eq!(store.read_point(1, 1).unwrap(), 5); // 6 + away(0.5 * -2)
     }
 
     #[test]
@@ -899,6 +902,7 @@ mod tests {
         let (first, second) = {
             let store = BlockStore::open(dir.path()).unwrap();
             let first = store.nudge(100, 200, 9, 1).unwrap();
+            assert_eq!(first.new_head, 9); // genesis
             assert_eq!(store.current_wal_gen(), 1);
 
             store.rollup().unwrap();
@@ -908,14 +912,14 @@ mod tests {
             assert_eq!(wals.iter().map(|(g, _)| *g).collect::<Vec<_>>(), vec![2]);
             // Further nudges land in the new generation.
             let second = store.nudge(100, 200, 11, 2).unwrap();
-            assert_eq!(second.new_head, 10); // (9 + 11) / 2
+            assert_eq!(second.new_head, 10); // 9 + away(0.5 * 2)
                                              // The new entry chains onto the pre-rollup tail.
             let entry = WalEntry {
                 prev_hash: first.head_hash,
                 local_x: 100,
                 local_y: 200,
-                numerator: 20,
-                denominator: 2,
+                numerator: 10,
+                denominator: 1,
                 head: 10,
                 timestamp: 2,
             };
@@ -926,7 +930,7 @@ mod tests {
         let store = BlockStore::open(dir.path()).unwrap();
         assert_eq!(store.read_point(100, 200).unwrap(), 10);
         let ema = store.ema_state(100, 200).unwrap().unwrap();
-        assert_eq!((ema.numerator, ema.denominator), (20, 2));
+        assert_eq!((ema.numerator, ema.denominator), (10, 1));
         // The chain tail is the latest entry, which lived in generation 2.
         assert_eq!(
             store.last_head_hash(100, 200).unwrap(),
@@ -934,7 +938,7 @@ mod tests {
         );
         let r = store.nudge(100, 200, 6, 3).unwrap();
         assert_eq!(store.last_head_hash(100, 200).unwrap(), Some(r.head_hash));
-        assert_eq!(store.read_point(100, 200).unwrap(), 8); // (20 + 6) / 3
+        assert_eq!(store.read_point(100, 200).unwrap(), 8); // 10 + away(0.5 * -4)
         assert_ne!(first.head_hash, second.head_hash);
     }
 
@@ -1124,29 +1128,31 @@ mod tests {
             assert_eq!(tail[0].numerator, 12_345);
             assert_eq!(tail[0].denominator, 1);
 
-            // Later nudges build ON the reset, rather than erasing it.
+            // Later nudges build ON the reset, rather than erasing it:
+            // §7.1 alpha = 0.5, x = 12_345, v = 3 ->
+            // 12_345 + round_away(0.5 * (3 - 12_345)) = 12_345 - 6_171 = 6_174.
             let r = store.nudge(9, 9, 3, 2_000).unwrap();
-            assert_eq!(r.new_head, (12_345 + 3) / 2);
+            assert_eq!(r.new_head, 6_174);
             assert_eq!(store.last_head_hash(9, 9).unwrap(), Some(r.head_hash));
 
             store.rollup().unwrap();
         }
         let store = BlockStore::open(dir.path()).unwrap();
-        assert_eq!(store.read_point(9, 9).unwrap(), (12_345 + 3) / 2);
+        assert_eq!(store.read_point(9, 9).unwrap(), 6_174);
         let ema = store.ema_state(9, 9).unwrap().unwrap();
-        assert_eq!((ema.numerator, ema.denominator), (12_348, 2));
+        assert_eq!((ema.numerator, ema.denominator), (6_174, 1));
     }
 
     #[test]
     fn read_only_nodes_still_allow_sovereign_resets() {
         let dir = TestDir::new("ro-reset");
-        let store = BlockStore::open_with_max_den(dir.path(), 0).unwrap();
+        let store = BlockStore::open_with_alpha(dir.path(), 0).unwrap();
         assert!(store.is_read_only());
         assert!(matches!(
             store.nudge(1, 1, 5, 1),
             Err(StorageError::ReadOnly)
         ));
-        // max_den = 0 gates the wire, not the operator.
+        // alpha = 0 gates the wire, not the operator.
         let receipt = store.write_head(1, 1, 7, 1).unwrap();
         assert_eq!(receipt.new_head, 7);
         assert_eq!(store.read_point(1, 1).unwrap(), 7);
@@ -1247,37 +1253,38 @@ mod tests {
     }
 
     #[test]
-    fn out_of_range_max_den_is_rejected() {
-        // RFC-0001 §7.1: valid values are 0 (read-only) and 1..=2^31.
-        let dir = TestDir::new("max-den-range");
-        assert!(BlockStore::open_with_max_den(dir.path(), MAX_DEN_LIMIT).is_ok());
-        assert!(BlockStore::open_with_max_den(dir.path(), 0).is_ok());
+    fn out_of_range_alpha_is_rejected() {
+        // §7.1: valid values are 0 (read-only) and 1..=1_000_000 ppm.
+        let dir = TestDir::new("alpha-range");
+        assert!(BlockStore::open_with_alpha(dir.path(), ALPHA_PPM_LIMIT).is_ok());
+        assert!(BlockStore::open_with_alpha(dir.path(), 0).is_ok());
         assert!(matches!(
-            BlockStore::open_with_max_den(dir.path(), MAX_DEN_LIMIT + 1),
-            Err(StorageError::InvalidMaxDen { .. })
+            BlockStore::open_with_alpha(dir.path(), ALPHA_PPM_LIMIT + 1),
+            Err(StorageError::InvalidEmaAlpha { .. })
         ));
         assert!(matches!(
-            BlockStore::open_with_max_den(dir.path(), u64::MAX),
-            Err(StorageError::InvalidMaxDen { .. })
+            BlockStore::open_with_alpha(dir.path(), u64::MAX),
+            Err(StorageError::InvalidEmaAlpha { .. })
         ));
     }
 
     #[test]
-    fn default_open_uses_the_rfc_default_max_den() {
-        let dir = TestDir::new("max-den-default");
+    fn default_open_uses_the_rfc_default_alpha() {
+        let dir = TestDir::new("alpha-default");
         let store = BlockStore::open(dir.path()).unwrap();
-        assert_eq!(store.max_den(), 32);
-        assert_eq!(store.max_den(), DEFAULT_MAX_DEN);
+        assert_eq!(store.ema_alpha_ppm(), 500_000);
+        assert_eq!(store.ema_alpha_ppm(), DEFAULT_EMA_ALPHA_PPM);
         assert!(!store.is_read_only());
     }
 
     #[test]
-    fn custom_max_den_drives_the_ema() {
-        let dir = TestDir::new("max-den-4");
-        let mut reference = EmaState::with_max_den(1, 4);
+    fn custom_alpha_drives_the_ema() {
+        // alpha = 1/16: a slower blend than the default 0.5.
+        let dir = TestDir::new("alpha-62500");
+        let mut reference = EmaState::with_alpha(1, 62_500);
         {
-            let store = BlockStore::open_with_max_den(dir.path(), 4).unwrap();
-            assert_eq!(store.max_den(), 4);
+            let store = BlockStore::open_with_alpha(dir.path(), 62_500).unwrap();
+            assert_eq!(store.ema_alpha_ppm(), 62_500);
             assert!(!store.is_read_only());
 
             let r = store.nudge(10, 10, 1, 1).unwrap();
@@ -1288,9 +1295,9 @@ mod tests {
                 assert_eq!(r.new_head, reference.head(), "step {i}");
             }
         }
-        // The custom threshold is node configuration: reopen with the same
+        // The weight is node configuration: reopen with the same
         // value to recover the identical EMA state from the WAL.
-        let store = BlockStore::open_with_max_den(dir.path(), 4).unwrap();
+        let store = BlockStore::open_with_alpha(dir.path(), 62_500).unwrap();
         assert_eq!(store.ema_state(10, 10).unwrap().unwrap(), reference);
         assert_eq!(store.read_point(10, 10).unwrap(), reference.head());
     }
@@ -1298,8 +1305,8 @@ mod tests {
     #[test]
     fn fresh_read_only_node_rejects_every_nudge() {
         let dir = TestDir::new("readonly-fresh");
-        let store = BlockStore::open_with_max_den(dir.path(), 0).unwrap();
-        assert_eq!(store.max_den(), 0);
+        let store = BlockStore::open_with_alpha(dir.path(), 0).unwrap();
+        assert_eq!(store.ema_alpha_ppm(), 0);
         assert!(store.is_read_only());
         assert!(matches!(
             store.nudge(0, 0, 1, 1),
@@ -1316,8 +1323,8 @@ mod tests {
             let store = BlockStore::open(dir.path()).unwrap();
             store.nudge(4, 5, 21, 1).unwrap();
         }
-        // Reopen the same block in read-only mode (max_den = 0).
-        let store = BlockStore::open_with_max_den(dir.path(), 0).unwrap();
+        // Reopen the same block in read-only mode (alpha = 0).
+        let store = BlockStore::open_with_alpha(dir.path(), 0).unwrap();
         assert!(matches!(
             store.nudge(4, 5, 8, 2),
             Err(StorageError::ReadOnly)

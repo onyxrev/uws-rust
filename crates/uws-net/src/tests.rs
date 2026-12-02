@@ -65,16 +65,16 @@ struct Node {
     _dir: TestDir,
 }
 
-async fn spawn_node(tag: &str, seed: u8, max_den: u64) -> Node {
-    spawn_node_with_pow(tag, seed, max_den, 0).await
+async fn spawn_node(tag: &str, seed: u8, alpha_ppm: u64) -> Node {
+    spawn_node_with_pow(tag, seed, alpha_ppm, 0).await
 }
 
 /// [`spawn_node`] with an explicit §4.5 claim-difficulty threshold: the
 /// node's inventory rejects records below `min_pow` bits, and its own
 /// claim is minted (ground) to that threshold.
-async fn spawn_node_with_pow(tag: &str, seed: u8, max_den: u64, min_pow: u32) -> Node {
+async fn spawn_node_with_pow(tag: &str, seed: u8, alpha_ppm: u64, min_pow: u32) -> Node {
     let dir = TestDir::new(tag);
-    let store = Arc::new(BlockStore::open_with_max_den(dir.path(), max_den).expect("open store"));
+    let store = Arc::new(BlockStore::open_with_alpha(dir.path(), alpha_ppm).expect("open store"));
     let signing_key = key(seed);
     // Self-certifying Block ID (§3.3): the block is derived, never chosen.
     let block = uws_core::claim::derive_block(&signing_key.verifying_key().to_bytes());
@@ -139,7 +139,7 @@ async fn info_logging_keeps_session_behavior_identical() {
     // default (§6.7): same reference descriptor, same receipts, same
     // endpoint record. Logging is observation, never behavior.
     let dir = TestDir::new("info-logging");
-    let store = Arc::new(BlockStore::open_with_max_den(dir.path(), 32).expect("open store"));
+    let store = Arc::new(BlockStore::open_with_alpha(dir.path(), 500_000).expect("open store"));
     let signing_key = key(70);
     let block = uws_core::claim::derive_block(&signing_key.verifying_key().to_bytes());
     let mut inventory = Inventory::new();
@@ -206,7 +206,7 @@ async fn announced_endpoint_record_uses_the_override() {
     // (a hostname is fine) replaces it and is served verbatim over
     // RESOLVE_BLOCK, signature intact.
     let dir = TestDir::new("announce-override");
-    let store = Arc::new(BlockStore::open_with_max_den(dir.path(), 32).expect("open store"));
+    let store = Arc::new(BlockStore::open_with_alpha(dir.path(), 500_000).expect("open store"));
     let signing_key = key(70);
     let block = uws_core::claim::derive_block(&signing_key.verifying_key().to_bytes());
     let mut inventory = Inventory::new();
@@ -256,7 +256,7 @@ async fn announced_endpoint_record_uses_the_override() {
 
 #[tokio::test]
 async fn banner_bytes_are_exact() {
-    let node = spawn_node("banner", 1, 32).await;
+    let node = spawn_node("banner", 1, 500_000).await;
     let mut raw = TcpStream::connect(node.handle.addr).await.unwrap();
     let mut buf = Vec::new();
     timeout(TEST_TIMEOUT, async {
@@ -281,7 +281,7 @@ async fn banner_bytes_are_exact() {
 
 #[tokio::test]
 async fn handshake_rejects_wrong_server_key() {
-    let node = spawn_node("keymismatch", 2, 32).await;
+    let node = spawn_node("keymismatch", 2, 500_000).await;
     let wrong_key = key(201);
     let result = timeout(
         TEST_TIMEOUT,
@@ -295,7 +295,7 @@ async fn handshake_rejects_wrong_server_key() {
 
 #[tokio::test]
 async fn describe_returns_the_reference_document() {
-    let node = spawn_node("describe", 3, 32).await;
+    let node = spawn_node("describe", 3, 500_000).await;
     let mut client = connect(&node).await;
     let describe = timeout(TEST_TIMEOUT, client.describe())
         .await
@@ -303,17 +303,17 @@ async fn describe_returns_the_reference_document() {
         .expect("describe");
     // The descriptor matches the reference document for the derived
     // block, with a zero block hash on a freshly opened store.
-    let expected = crate::proto::describe_payload(node.block, 32, 0, &[0; 32]);
+    let expected = crate::proto::describe_payload(node.block, 500_000, 0, &[0; 32]);
     assert_eq!(describe, String::from_utf8(expected).unwrap());
 
-    // A read-only node reports max_den 0.
+    // A read-only node reports alpha 0.
     let ro = spawn_node("describe-ro", 4, 0).await;
     let mut client = connect(&ro).await;
     let describe = timeout(TEST_TIMEOUT, client.describe())
         .await
         .expect("timeout")
         .expect("describe");
-    assert!(describe.contains("\"default_max_den\":0"), "{describe}");
+    assert!(describe.contains("\"default_ema_alpha\":0"), "{describe}");
     let expected = crate::proto::describe_payload(ro.block, 0, 0, &[0; 32]);
     assert_eq!(describe, String::from_utf8(expected).unwrap());
     node.handle.shutdown().await;
@@ -322,7 +322,7 @@ async fn describe_returns_the_reference_document() {
 
 #[tokio::test]
 async fn nudge_batch_round_trip_and_reads() {
-    let node = spawn_node("nudge", 5, 32).await;
+    let node = spawn_node("nudge", 5, 500_000).await;
     let mut client = connect(&node).await;
 
     let receipts = timeout(
@@ -384,7 +384,7 @@ async fn read_only_server_rejects_every_nudge() {
 
 #[tokio::test]
 async fn read_rect_streams_across_multiple_chunks() {
-    let node = spawn_node("rect", 7, 32).await;
+    let node = spawn_node("rect", 7, 500_000).await;
     let mut client = connect(&node).await;
 
     // A 128x128 slice of untouched weights: 16,384 zeros, streamed as
@@ -425,7 +425,7 @@ async fn read_rect_streams_across_multiple_chunks() {
 
 #[tokio::test]
 async fn multi_chunk_streaming_shape_is_exact() {
-    let node = spawn_node("chunks", 8, 32).await;
+    let node = spawn_node("chunks", 8, 500_000).await;
     let mut client = connect(&node).await;
 
     // Request a slice of exactly 16,384 weights: two chunks of
@@ -476,7 +476,7 @@ async fn multi_chunk_streaming_shape_is_exact() {
 
 #[tokio::test]
 async fn get_chain_returns_recent_entries_newest_first() {
-    let node = spawn_node("chain", 9, 32).await;
+    let node = spawn_node("chain", 9, 500_000).await;
     let mut client = connect(&node).await;
     let receipts = timeout(
         TEST_TIMEOUT,
@@ -509,7 +509,7 @@ async fn get_chain_returns_recent_entries_newest_first() {
 
 #[tokio::test]
 async fn resolve_block_serves_the_signed_endpoint_record() {
-    let node = spawn_node("resolve", 10, 32).await;
+    let node = spawn_node("resolve", 10, 500_000).await;
     let mut client = connect(&node).await;
 
     let record = timeout(TEST_TIMEOUT, client.resolve_block(node.block))
@@ -530,8 +530,8 @@ async fn resolve_block_serves_the_signed_endpoint_record() {
 
 #[tokio::test]
 async fn gossip_pulls_verified_endpoint_records_between_nodes() {
-    let node_a = spawn_node("gossip-a", 11, 32).await;
-    let node_b = spawn_node("gossip-b", 12, 32).await;
+    let node_a = spawn_node("gossip-a", 11, 500_000).await;
+    let node_b = spawn_node("gossip-b", 12, 500_000).await;
 
     // A learns B's claim (out of band here; in production via DAG sync).
     {
@@ -621,8 +621,8 @@ async fn announce_endpoint_caches_a_verified_record() {
     // §5.2 rule 4: an unsolicited ANNOUNCE_ENDPOINT is cached under the
     // §5.2 rules and never answered — the resolver learns the new route
     // without polling RESOLVE_BLOCK.
-    let node_a = spawn_node("announce-a", 40, 32).await;
-    let node_b = spawn_node("announce-b", 41, 32).await;
+    let node_a = spawn_node("announce-a", 40, 500_000).await;
+    let node_b = spawn_node("announce-b", 41, 500_000).await;
     learn_claim(&node_a, &node_b).await;
 
     let mut client = connect(&node_a).await;
@@ -660,8 +660,8 @@ async fn announce_endpoint_drops_untrusted_and_stale_records_silently() {
     // §5.2 rule 4: a record whose block is unclaimed here, whose
     // signature fails, or whose timestamp loses to the cached one is
     // ignored WITHOUT an ERROR frame, and the session stays usable.
-    let node_a = spawn_node("announce-drop-a", 42, 32).await;
-    let node_b = spawn_node("announce-drop-b", 43, 32).await;
+    let node_a = spawn_node("announce-drop-a", 42, 500_000).await;
+    let node_b = spawn_node("announce-drop-b", 43, 500_000).await;
     learn_claim(&node_a, &node_b).await;
 
     let mut client = connect(&node_a).await;
@@ -723,7 +723,7 @@ async fn malformed_announce_endpoint_is_recoverable() {
     // structure is a RECOVERABLE MALFORMED — answered with ERROR and the
     // session stays open. Trust failures (above) are silent; structure
     // failures are not.
-    let node = spawn_node("announce-malformed", 44, 32).await;
+    let node = spawn_node("announce-malformed", 44, 500_000).await;
     let mut client = connect(&node).await;
 
     let (op, payload) = timeout(
@@ -752,8 +752,8 @@ async fn gossip_cycle_announces_the_own_endpoint_record() {
     // records, pushes its tip — and announces its OWN endpoint record
     // (§5.1), which is the only way A's cache can learn B's route here:
     // B's pull of its own block from A finds nothing.
-    let node_a = spawn_node("cycle-announce-a", 45, 32).await;
-    let node_b = spawn_node("cycle-announce-b", 46, 32).await;
+    let node_a = spawn_node("cycle-announce-a", 45, 500_000).await;
+    let node_b = spawn_node("cycle-announce-b", 46, 500_000).await;
     // A must know B's claim to verify B's announced record (§5.2 rule 1).
     learn_claim(&node_a, &node_b).await;
 
@@ -800,7 +800,7 @@ async fn sync_rejects_below_threshold_claims_and_never_rerequests() {
     // difficulty, so A's claim is rejected once — and its hash is
     // remembered as a fetch-suppression hint: the second cycle does
     // not fetch it again.
-    let node_a = spawn_node("pow-sync-a", 60, 32).await;
+    let node_a = spawn_node("pow-sync-a", 60, 500_000).await;
     let a_difficulty = {
         let inv = node_a.inventory.lock().await;
         inv.owner(node_a.block).expect("own claim").pow_difficulty()
@@ -858,7 +858,7 @@ async fn sync_judges_records_in_isolation() {
     // A's under-difficulty claim on its own difficulty while accepting
     // A's other, properly ground record — and the two outcomes never
     // interact across cycles (§4.5 per-record policy).
-    let node_a = spawn_node("isolation-a", 62, 32).await;
+    let node_a = spawn_node("isolation-a", 62, 500_000).await;
     let (a_claim_hash, a_difficulty) = {
         let inv = node_a.inventory.lock().await;
         let claim = inv.owner(node_a.block).expect("own claim");
@@ -987,7 +987,7 @@ async fn sync_accepts_claims_meeting_the_threshold() {
 
 #[tokio::test]
 async fn semantic_errors_keep_the_session_alive() {
-    let node = spawn_node("errors", 13, 32).await;
+    let node = spawn_node("errors", 13, 500_000).await;
     let mut client = connect(&node).await;
 
     // Out-of-bounds rect: ERROR MALFORMED, session continues (§6.4).
@@ -1028,7 +1028,7 @@ async fn semantic_errors_keep_the_session_alive() {
 
 #[tokio::test]
 async fn oversized_nudge_batch_is_rejected() {
-    let node = spawn_node("bigbatch", 14, 32).await;
+    let node = spawn_node("bigbatch", 14, 500_000).await;
     let mut client = connect(&node).await;
     // Bypass the client-side guard: send a raw frame whose batch exceeds
     // the response-side item cap; the server must answer ERROR MALFORMED.
@@ -1056,7 +1056,7 @@ async fn oversized_nudge_batch_is_rejected() {
 
 #[tokio::test]
 async fn server_shutdown_stops_accepting() {
-    let node = spawn_node("shutdown", 15, 32).await;
+    let node = spawn_node("shutdown", 15, 500_000).await;
     let addr = node.handle.addr;
     let mut client = connect(&node).await;
     timeout(TEST_TIMEOUT, client.describe())
@@ -1073,7 +1073,7 @@ async fn server_shutdown_stops_accepting() {
 
 #[tokio::test]
 async fn garbage_after_handshake_closes_the_connection() {
-    let node = spawn_node("garbage", 16, 32).await;
+    let node = spawn_node("garbage", 16, 500_000).await;
     let mut raw = TcpStream::connect(node.handle.addr).await.unwrap();
     crate::banner::read_banner(&mut raw).await.unwrap();
     let mut session = crate::noise::NoiseSession::handshake_initiator(
@@ -1205,7 +1205,7 @@ async fn client_rejects_non_utf8_descriptors() {
 
 #[tokio::test]
 async fn client_guards_reject_oversized_batches_locally() {
-    let node = spawn_node("guards", 17, 32).await;
+    let node = spawn_node("guards", 17, 500_000).await;
     let mut client = connect(&node).await;
     let big_reads: Vec<(u32, u32)> = (0..=frame::MAX_READ_ITEMS as u32)
         .map(|i| (i % 1_000, i / 1_000))
@@ -1265,7 +1265,7 @@ async fn insert_claim_batch(node: &Node, len: usize) -> Vec<[u8; 32]> {
 
 #[tokio::test]
 async fn record_sync_fetches_the_full_set() {
-    let node = spawn_node("sync-set", 20, 32).await;
+    let node = spawn_node("sync-set", 20, 500_000).await;
     // The node already claims its own block; add three more records.
     let batch = insert_claim_batch(&node, 3).await;
 
@@ -1305,7 +1305,7 @@ async fn record_sync_fetches_the_full_set() {
 
 #[tokio::test]
 async fn get_hashes_reports_the_full_set_with_pagination() {
-    let node = spawn_node("sync-tips", 21, 32).await;
+    let node = spawn_node("sync-tips", 21, 500_000).await;
     let _batch = insert_claim_batch(&node, 3).await;
     let mut client = connect(&node).await;
 
@@ -1405,7 +1405,7 @@ async fn hash_pagination_reaches_every_record() {
     // A record set larger than one HASHES page (2,047): the puller must
     // walk the pages and fetch every record (§6.6), instead of silently
     // losing everything past the first page.
-    let node = spawn_node("sync-pages", 26, 32).await;
+    let node = spawn_node("sync-pages", 26, 500_000).await;
     // 2,050 records + the node's own claim = 2,051: 2,047 + 4.
     insert_genesis_claims(&node, 2050).await;
 
@@ -1464,7 +1464,7 @@ async fn sync_caps_endless_hash_pages() {
 
 #[tokio::test]
 async fn get_claims_omits_missing_hashes_without_error() {
-    let node = spawn_node("sync-missing", 22, 32).await;
+    let node = spawn_node("sync-missing", 22, 500_000).await;
     let mut client = connect(&node).await;
 
     // A hash nobody has: omitted, count = 0, no ERROR (§6.6).
@@ -1498,7 +1498,7 @@ async fn get_claims_omits_missing_hashes_without_error() {
 
 #[tokio::test]
 async fn get_claims_rejects_batches_beyond_the_cap() {
-    let node = spawn_node("sync-cap", 23, 32).await;
+    let node = spawn_node("sync-cap", 23, 500_000).await;
     let mut client = connect(&node).await;
     // Hand-built payload: 256 hashes fits the frame but exceeds the batch
     // cap; the encoder guard would reject it locally, so the server must.
@@ -1516,7 +1516,7 @@ async fn get_claims_rejects_batches_beyond_the_cap() {
 
 #[tokio::test]
 async fn announce_records_push_keeps_the_session_alive() {
-    let node = spawn_node("sync-push", 24, 32).await;
+    let node = spawn_node("sync-push", 24, 500_000).await;
     let mut client = connect(&node).await;
 
     // A freshly recorded claim's hash is pushed unsolicited (§6.6): no
@@ -1651,7 +1651,7 @@ async fn sync_surfaces_error_replies() {
 async fn gossip_cycle_skips_dead_peers() {
     // One dead peer and one live one: the cycle skips the dead address and
     // still syncs from the live node.
-    let node = spawn_node("cycle-live", 25, 32).await;
+    let node = spawn_node("cycle-live", 25, 500_000).await;
     let dead: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
     let endpoints = Arc::new(tokio::sync::Mutex::new(EndpointCache::default()));
     let inventory = Arc::new(tokio::sync::Mutex::new(Inventory::new()));
@@ -1679,7 +1679,7 @@ async fn frame_budget_sends_rate_limited_and_closes() {
     // ERROR RATE_LIMITED (§6.7).
     let server_key = key(70);
     let store =
-        Arc::new(BlockStore::open_with_max_den(TestDir::new("rate-limit").path(), 32).unwrap());
+        Arc::new(BlockStore::open_with_alpha(TestDir::new("rate-limit").path(), 32).unwrap());
     let inventory = Arc::new(Mutex::new(Inventory::new()));
     let endpoints = Arc::new(Mutex::new(EndpointCache::default()));
     let listen: SocketAddr = "127.0.0.1:0".parse().unwrap();
@@ -1723,8 +1723,7 @@ async fn frame_budget_sends_rate_limited_and_closes() {
 #[tokio::test]
 async fn connection_cap_refuses_excess_sessions() {
     let server_key = key(72);
-    let store =
-        Arc::new(BlockStore::open_with_max_den(TestDir::new("conn-cap").path(), 32).unwrap());
+    let store = Arc::new(BlockStore::open_with_alpha(TestDir::new("conn-cap").path(), 32).unwrap());
     let inventory = Arc::new(Mutex::new(Inventory::new()));
     let endpoints = Arc::new(Mutex::new(EndpointCache::default()));
     let listen: SocketAddr = "127.0.0.1:0".parse().unwrap();

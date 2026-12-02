@@ -25,12 +25,11 @@ pub enum StorageError {
     WalCorruption(String),
     /// The EMA snapshot file is malformed.
     SnapshotCorruption(String),
-    /// The node is read-only (`max_den = 0`); nudges are rejected.
+    /// The node is read-only (`alpha = 0`); nudges are rejected.
     ReadOnly,
-    /// `max_den` is neither `0` (read-only) nor within `1 ..= 2^31`
-    /// (RFC-0001 §7.1); larger values can overflow the int64 EMA
-    /// numerator.
-    InvalidMaxDen { max_den: u64 },
+    /// `alpha` is neither `0` (read-only) nor within `0..=1` with at
+    /// most six fractional digits (RFC-0001 §7.1).
+    InvalidEmaAlpha { alpha_ppm: u64 },
 }
 
 impl fmt::Display for StorageError {
@@ -54,10 +53,10 @@ impl fmt::Display for StorageError {
             }
             Self::WalCorruption(detail) => write!(f, "WAL corruption: {detail}"),
             Self::SnapshotCorruption(detail) => write!(f, "EMA snapshot corruption: {detail}"),
-            Self::ReadOnly => write!(f, "nudge rejected: node is read-only (max_den = 0)"),
-            Self::InvalidMaxDen { max_den } => write!(
+            Self::ReadOnly => write!(f, "nudge rejected: node is read-only (alpha = 0)"),
+            Self::InvalidEmaAlpha { alpha_ppm } => write!(
                 f,
-                "max_den {max_den} out of range: 0 (read-only) or 1..=2^31 (RFC-0001 §7.1)"
+                "EMA alpha {alpha_ppm} ppm out of range: 0 (read-only) or 1..=1_000_000 (RFC-0001 §7.1)"
             ),
         }
     }
@@ -115,14 +114,14 @@ mod tests {
         );
         assert_eq!(
             StorageError::ReadOnly.to_string(),
-            "nudge rejected: node is read-only (max_den = 0)"
+            "nudge rejected: node is read-only (alpha = 0)"
         );
         assert_eq!(
-            StorageError::InvalidMaxDen {
-                max_den: 1u64 << 40
+            StorageError::InvalidEmaAlpha {
+                alpha_ppm: 1_000_001
             }
             .to_string(),
-            "max_den 1099511627776 out of range: 0 (read-only) or 1..=2^31 (RFC-0001 §7.1)"
+            "EMA alpha 1000001 ppm out of range: 0 (read-only) or 1..=1_000_000 (RFC-0001 §7.1)"
         );
         let io_err = StorageError::Io(io::Error::new(io::ErrorKind::NotFound, "gone"));
         assert_eq!(io_err.to_string(), "storage I/O failure: gone");
